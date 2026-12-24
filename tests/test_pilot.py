@@ -962,6 +962,31 @@ def test_conflicting_sources_for_one_post_are_excluded_instead_of_overwritten(tm
     assert [p["post_id"] for p in browser.collect(GROUP, threading.Event())] == ["2"]
 
 
+@pytest.mark.parametrize("rendered,author", [
+    ("臨打缺人，今晚七點", "測試同學"),
+    ("🏐臨打缺人，今晚七點\nhttps://docs.google.com/.../viewform", "測試同學"),
+    ("12/25\n… 查看更多", "測試同學"),
+    ("🏐臨打缺人，今晚七點\nhttps://docs.google.com/forms/d/e/1FAIpQL/viewform", "大安國小"),
+])
+def test_loaded_record_wins_when_the_page_shows_the_same_post_differently(tmp_path, rendered, author):
+    full = "🏐臨打缺人，今晚七點\nhttps://docs.google.com/forms/d/e/1FAIpQL/viewform"
+    record = {**source("1", full), "posted_at": "", "published_at": "2026-12-24T11:00:00Z", "complete": True}
+    driver = Driver()
+    driver.posts = [{**source("1", rendered), "author": author}, record, source("2", "有效貼文")]
+    browser = PilotBrowser(tmp_path)
+    browser.driver = driver
+    posts = {post["post_id"]: post for post in browser.collect(GROUP, threading.Event())}
+    assert set(posts) == {"1", "2"}
+    assert (posts["1"]["content"], posts["1"]["author"]) == (full, "測試同學")
+    assert posts["1"]["posted_at"] == "3 分鐘前" and posts["1"]["published_at"].startswith("2026-12-24T11:00:00")
+
+
+def test_page_script_marks_only_loaded_records_as_complete():
+    from app.pilot_browser import PILOT_EXTRACT_POSTS
+    assert PILOT_EXTRACT_POSTS.rstrip().endswith(
+        "extractLoadedPostMetadata(arguments[0], arguments[1] || []).map(post => ({...post, complete:true})));")
+
+
 def test_same_verified_post_id_can_use_its_loaded_full_record_without_mixing_fields(tmp_path):
     prefix = "相同貼文已透過兩個來源各自驗證了網址與識別碼，這段內容在畫面中被截斷"
     driver = Driver()

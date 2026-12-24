@@ -56,7 +56,8 @@ def post_extractor_script():
     rendered = EXTRACTOR_PATH.read_text(encoding="utf-8")
     return (metadata + "\nconst renderedPosts=(function(){\n" + rendered +
             "\n}).apply(null,arguments);\n" +
-            "return renderedPosts.concat(extractLoadedPostMetadata(arguments[0], arguments[1] || []));")
+            "return renderedPosts.concat(extractLoadedPostMetadata(arguments[0], arguments[1] || [])"
+            ".map(post => ({...post, complete:true})));")
 
 
 PILOT_EXTRACT_POSTS = post_extractor_script()
@@ -349,7 +350,8 @@ class PilotBrowser:
                 url, post_id = canonical_post_url(raw_url) if post_belongs_to_group(raw_url, expected_group) else ("", "")
                 post = {"post_id": post_id, "url": url, "content": content,
                         "author": str(item.get("author", "")).strip(), "posted_at": str(item.get("posted_at", "")),
-                        "published_at": normalize_published_at(item.get("published_at", ""))}
+                        "published_at": normalize_published_at(item.get("published_at", "")),
+                        "complete": item.get("complete") is True}
                 if item.get("timestamp_conflict"):
                     post["timestamp_conflict"] = True
                 if not post_id:
@@ -359,7 +361,15 @@ class PilotBrowser:
                 if post_id in conflicts:
                     continue
                 previous = posts.get(post_id)
-                if previous:
+                if previous and previous["complete"] != post["complete"]:
+                    # A loaded record holds its own ID, author and full text. The rendered
+                    # copy drops emoji, shortens links and may show a place or tagged friend.
+                    record, rendered = (previous, post) if previous["complete"] else (post, previous)
+                    post = {**record, "posted_at": record["posted_at"] or rendered["posted_at"],
+                            "published_at": record["published_at"] or rendered["published_at"]}
+                    if previous.get("timestamp_conflict") or item.get("timestamp_conflict"):
+                        post["timestamp_conflict"] = True
+                elif previous:
                     author_conflict = previous["author"] and post["author"] and previous["author"] != post["author"]
                     if author_conflict or not consistent_post_content(previous["content"], content):
                         posts.pop(post_id)
