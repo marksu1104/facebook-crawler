@@ -449,3 +449,18 @@ test('the latest preview retains the source order ahead of older stored posts',a
     assert.deepEqual(app.errors,[]);
   } finally {await app.close();}
 });
+
+test('an unchanged refresh keeps the post and event elements in place',async()=>{
+  const post={id:'a',post_id:'1',author:'甲',content:'臨打缺人 & "今晚"',url:'https://www.facebook.com/groups/1/posts/1/',matched:true,hits:['臨打'],notification_status:'sent',first_seen:'2026-12-24T10:00:00Z'};
+  const app=await setup({posts:[post],events:[{at:'2026-12-24T10:00:00Z',level:'info',message:'檢查完成'}]});
+  const poll=async()=>{const count=app.calls.length;app.window.poll();await until(()=>app.calls.length>count);await new Promise(resolve=>setTimeout(resolve,20));};
+  try {
+    const shown=app.document.querySelector('#posts article'),event=app.document.querySelector('#events .event');
+    await poll();
+    assert.equal(app.document.querySelector('#posts article'),shown);
+    assert.equal(app.document.querySelector('#events .event'),event);
+    app.db.posts[0].content='臨打已滿';
+    await poll();
+    assert.match(app.document.querySelector('#posts article').textContent,/臨打已滿/);
+  } finally { await app.close(); }
+});

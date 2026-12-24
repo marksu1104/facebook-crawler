@@ -289,6 +289,15 @@
     </article>`;
   }
 
+  // Compare with the text written last, because the browser reads innerHTML back in its
+  // own spelling. Rewriting unchanged content would drop text selection and focus.
+  const written = {};
+  function setHTML(id, html) {
+    if (written[id] === html) return;
+    written[id] = html;
+    $(id).innerHTML = html;
+  }
+
   function renderPosts(data) {
     const posts = [...(data.posts || [])];
     const sourceOrder = new Map((data.status?.preview_post_ids || []).map((id, index) => [String(id), index]));
@@ -316,12 +325,12 @@
     else if (posts.length) html = '<div class="empty-state"><div class="empty-symbol" aria-hidden="true">⌕</div><h3>目前沒有符合條件的貼文</h3><p>可以查看全部貼文，或調整左側的關鍵字再儲存。</p></div>';
     else if (data.status?.baseline_ready) html = '<div class="empty-state"><div class="empty-symbol" aria-hidden="true">▤</div><h3>這次沒有讀取到貼文</h3><p>請確認追蹤視窗顯示社團貼文，再使用上方按鈕試讀一次。</p></div>';
     else html = '<div class="empty-state"><div class="empty-symbol" aria-hidden="true">▤</div><h3>關心的消息，會在這裡集合</h3><p>連接社團並試讀後，即可預覽貼文與關鍵字比對結果。</p><div class="empty-steps"><span>連接社團</span><span aria-hidden="true">→</span><span>試讀預覽</span><span aria-hidden="true">→</span><span>通知手機</span></div></div>';
-    if ($('posts').innerHTML !== html) $('posts').innerHTML = html;
+    setHTML('posts', html);
   }
 
   function renderEvents(events) {
     $('event-count').textContent = events.length;
-    $('events').innerHTML = events.length ? events.map(event => `<div class="event${event.level === 'error' ? ' error' : ''}"><time>${escapeHTML(dateLabel(event.at))}</time><p>${escapeHTML(sanitize(event.message))}</p></div>`).join('') : '<p class="empty">尚無紀錄</p>';
+    setHTML('events', events.length ? events.map(event => `<div class="event${event.level === 'error' ? ' error' : ''}"><time>${escapeHTML(dateLabel(event.at))}</time><p>${escapeHTML(sanitize(event.message))}</p></div>`).join('') : '<p class="empty">尚無紀錄</p>');
   }
 
   async function refresh() {
