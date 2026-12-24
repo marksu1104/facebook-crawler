@@ -123,7 +123,7 @@ def post_belongs_to_group(value, expected_group):
         parts = facebook_parts(value)
         group = urlparse(actual_group_url(expected_group)).path.split("/")[2]
         match = re.fullmatch(r"/groups/([^/]+)/(?:posts|permalink)/([^/]+)/?", parts.path)
-        return bool(match and match[1] == group)
+        return bool(match and match[1].casefold() == group.casefold())
     except ValueError:
         return False
 
@@ -281,9 +281,10 @@ class PilotBrowser:
             raise NeedsUserAction("請在追蹤瀏覽器打開社團首頁，確認貼文可見並切為新貼文，再按確認。") from None
         source = pilot_group_url(source_url)
         expected = expected_group or (source if "/groups/" in source else None)
-        if expected and actual != expected:
+        # Facebook ignores letter case in group names; keep the saved spelling for history.
+        if expected and actual.casefold() != expected.casefold():
             raise NeedsUserAction("目前開啟的是另一個社團，已停止讀取。請回到原追蹤社團。")
-        return actual
+        return expected or actual
 
     def collect(self, expected_group, cancel: threading.Event, refresh=False, max_posts=20):
         from selenium.common.exceptions import TimeoutException

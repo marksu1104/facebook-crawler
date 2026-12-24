@@ -987,6 +987,20 @@ def test_page_script_marks_only_loaded_records_as_complete():
         "extractLoadedPostMetadata(arguments[0], arguments[1] || []).map(post => ({...post, complete:true})));")
 
 
+def test_group_name_in_different_letter_case_is_the_same_group(tmp_path):
+    typed = "https://www.facebook.com/groups/TaipeiVolley"
+    shown = "https://www.facebook.com/groups/taipeivolley"
+    driver = Driver(shown)
+    driver.posts = [{**source("1"), "url": f"{shown}/posts/1/"}]
+    browser = PilotBrowser(tmp_path)
+    browser.driver = driver
+    assert browser.confirm(typed) == typed
+    assert [post["post_id"] for post in browser.collect(typed, threading.Event())] == ["1"]
+    driver.url = "https://www.facebook.com/groups/taipeivolley2"
+    with pytest.raises(NeedsUserAction, match="另一個社團"):
+        browser.confirm(typed, typed)
+
+
 def test_same_verified_post_id_can_use_its_loaded_full_record_without_mixing_fields(tmp_path):
     prefix = "相同貼文已透過兩個來源各自驗證了網址與識別碼，這段內容在畫面中被截斷"
     driver = Driver()

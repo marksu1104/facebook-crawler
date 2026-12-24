@@ -7,9 +7,12 @@ function scanPostMetadata(expectedGroupURL, responsePayloads = []) {
   const hosts = new Set(['facebook.com', 'www.facebook.com', 'm.facebook.com']);
   let expected;
   try { expected = new URL(expectedGroupURL); } catch { return {records:[], limit_exceeded:false}; }
-  const expectedMatch = expected.pathname.match(/^\/groups\/(\d+)\/?$/);
+  const expectedMatch = expected.pathname.match(/^\/groups\/([A-Za-z0-9._-]+)\/?$/);
   if (expected.protocol !== 'https:' || !hosts.has(expected.hostname) || expected.username || expected.password || (expected.port && expected.port !== '443') || !expectedMatch) return {records:[], limit_exceeded:false};
-  const groupId = expectedMatch[1];
+  const groupKey = expectedMatch[1];
+  // A named group is matched to its numeric ID through loaded data that states both.
+  const groupIds = new Set(/^\d+$/.test(groupKey) ? [groupKey] : []);
+  const namesExpectedGroup = segment => !!segment && !/^\d+$/.test(groupKey) && segment.toLowerCase() === groupKey.toLowerCase();
   let totalBytes = 0, objectCount = 0;
   const records = [];
   const storyTimes = new Map();
@@ -46,33 +49,46 @@ function scanPostMetadata(expectedGroupURL, responsePayloads = []) {
     return true;
   }
 
-  function canonicalUrl(value, postId) {
+  function facebookPath(value) {
     if (typeof value !== 'string') return '';
     try {
       const url = new URL(value);
       if (url.protocol !== 'https:' || !hosts.has(url.hostname) || url.username || url.password || (url.port && url.port !== '443')) return '';
       if ([...url.searchParams.keys()].some(key => ['comment_id', 'reply_comment_id'].includes(key.toLowerCase()))) return '';
-      const match = url.pathname.match(/^\/groups\/(\d+)\/(posts|permalink)\/(\d+)\/?$/);
-      if (!match || match[1] !== groupId || match[3] !== postId) return '';
-      // Facebook emits both routes for the exact same group/post identity.
-      return 'https://www.facebook.com/groups/' + groupId + '/posts/' + postId + '/';
+      return url.pathname;
     } catch { return ''; }
+  }
+
+  // The group part of a link to exactly this post, or '' when the link is not one.
+  function linkedGroup(value, postId, groupId) {
+    const match = facebookPath(value).match(/^\/groups\/([A-Za-z0-9._-]+)\/(posts|permalink)\/(\d+)\/?$/);
+    if (!match || match[3] !== postId || (/^\d+$/.test(match[1]) && match[1] !== groupId)) return '';
+    return match[1];
+  }
+
+  function inspectGroup(value) {
+    if (value.__typename !== 'Group' || typeof value.id !== 'string' || !/^\d+$/.test(value.id)) return;
+    if (namesExpectedGroup(facebookPath(value.url).match(/^\/groups\/([A-Za-z0-9._-]+)\/?$/)?.[1])) groupIds.add(value.id);
   }
 
   function inspect(value) {
     if (Array.isArray(value) || typeof value.post_id !== 'string' || !/^\d+$/.test(value.post_id)) return;
     if (value.__typename && value.__typename !== 'Story') return;
     if (value.is_published === false || value.is_pending === true || value.is_pending_approval === true || value.is_deleted === true || value.is_draft === true) return;
-    if (!value.target_group || value.target_group.id !== groupId || !value.message || typeof value.message.text !== 'string' || !value.message.text.trim()) return;
+    const groupId = value.target_group?.id;
+    if (typeof groupId !== 'string' || !/^\d+$/.test(groupId) || !value.message || typeof value.message.text !== 'string' || !value.message.text.trim()) return;
     if (!Array.isArray(value.actors)) return;
     const actors = value.actors.map(actor => actor && typeof actor.name === 'string' ? actor.name : '').filter(name => name.trim());
     if (!actors.length) return;
-    let url = '';
+    let linked = '';
     for (const field of ['permalink_url', 'wwwURL', 'url']) {
-      url = canonicalUrl(value[field], value.post_id);
-      if (url) break;
+      linked = linkedGroup(value[field], value.post_id, groupId);
+      if (linked) break;
     }
-    if (!url) return;
+    if (!linked) return;
+    if (namesExpectedGroup(linked)) groupIds.add(groupId);
+    // Both routes and both spellings of the group lead to this one address.
+    const url = 'https://www.facebook.com/groups/' + groupKey + '/posts/' + value.post_id + '/';
     const timestampStory = value.comet_sections?.timestamp?.story;
     const sameTimestampStory = timestampStory && (timestampStory.post_id === value.post_id || (typeof value.id === 'string' && timestampStory.id === value.id));
     const rawTime = value.creation_time ?? (sameTimestampStory ? timestampStory.creation_time : null);
@@ -119,6 +135,7 @@ function scanPostMetadata(expectedGroupURL, responsePayloads = []) {
           objectCount++;
           if (objectCount > MAX_OBJECTS) return {records:[], limit_exceeded:true, limit_reason:'objects'};
           inspectTime(frame.value);
+          inspectGroup(frame.value);
           if (frame.inFeed) inspect(frame.value);
           frame.entered = true;
           if (!Array.isArray(frame.value)) frame.keys = Object.keys(frame.value);
@@ -145,7 +162,8 @@ function scanPostMetadata(expectedGroupURL, responsePayloads = []) {
     }
     else record.published_at = storyTimes.get(record.story_id) || record.published_at;
   }
-  return {records, limit_exceeded:false};
+  // More than one ID for the same name is contradictory, so nothing is trusted.
+  return {records:groupIds.size === 1 ? records.filter(record => groupIds.has(record.group_id)) : [], limit_exceeded:false};
 }
 
 function extractLoadedPostMetadata(expectedGroupURL, responsePayloads = []) {

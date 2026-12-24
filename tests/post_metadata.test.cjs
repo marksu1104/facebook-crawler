@@ -198,3 +198,30 @@ test('a streaming patch for an attached share is not another feed publication',(
   const patch=JSON.stringify({path:['node','group_feed','edges',0,'node','attached_story'],data:record});
   assert.deepEqual(loaded([],group,[patch]),[]);
 });
+
+const named='https://www.facebook.com/groups/TaipeiVolley';
+const namedRecord={...record,permalink_url:'https://www.facebook.com/groups/taipeivolley/permalink/111/'};
+
+test('a named group reads posts whose own link carries the same name',()=>{
+  const posts=loaded([{content:{...namedRecord,creation_time:1700000000}}],named);
+  assert.deepEqual(posts.map(post=>[post.url,post.published_at]),[[named+'/posts/111/','2023-11-14T22:13:20.000Z']]);
+});
+
+test('numeric links in a named group need proof that the ID belongs to that name',()=>{
+  assert.deepEqual(loaded([{content:record}],named),[]);
+  const owner={__typename:'Group',id:'123456',url:'https://www.facebook.com/groups/taipeivolley/'};
+  assert.deepEqual(loaded([{content:[record,owner]}],named).map(post=>post.url),[named+'/posts/111/']);
+  const second={...record,post_id:'222',permalink_url:group+'/posts/222/'};
+  assert.deepEqual(loaded([{content:[second,namedRecord]}],named).map(post=>post.post_id).sort(),['111','222']);
+});
+
+test('a named group never accepts posts from another group',()=>{
+  const foreign={...record,post_id:'333',target_group:{id:'999999'},permalink_url:'https://www.facebook.com/groups/other/posts/333/'};
+  assert.deepEqual(loaded([{content:[namedRecord,foreign]}],named).map(post=>post.post_id),['111']);
+  const sameNameOtherId={...namedRecord,post_id:'444',target_group:{id:'999999'},permalink_url:'https://www.facebook.com/groups/taipeivolley/posts/444/'};
+  assert.deepEqual(loaded([{content:[namedRecord,sameNameOtherId]}],named),[]);
+});
+
+test('a numeric group accepts its own posts when their links use the group name',()=>{
+  assert.deepEqual(loaded([{content:namedRecord}]).map(post=>post.url),[group+'/posts/111/']);
+});
