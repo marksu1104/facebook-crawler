@@ -18,11 +18,19 @@ from .notifications import normalize_published_at
 
 FACEBOOK_HOSTS = {"facebook.com", "www.facebook.com", "m.facebook.com"}
 SNAPSHOT = r"""
+// A member's post can quote a restriction notice, so posts are left out of the text.
+const memberText = '[role="feed"],[role="article"],[data-ad-preview="message"],[data-ad-rendering-role="story_message"],[data-ad-comet-preview="message"]';
+function noticeText(node) {
+  if (node.matches(memberText) || getComputedStyle(node).display === 'none') return '';
+  if (!node.querySelector(memberText)) return node.innerText || '';
+  return [...node.children].map(noticeText).join('\n');
+}
 return {
   url: location.href,
   ready: document.readyState,
   visibility: document.visibilityState,
-  text: (document.body?.innerText || '').slice(0, 20000),
+  // Half an emoji at the cut cannot be sent back by the browser driver.
+  text: (document.body ? noticeText(document.body) : '').slice(0, 20000).replace(/[\uD800-\uDBFF]$/, ''),
   login: !!document.querySelector('input[name="email"],input[name="pass"]'),
   challenge: !!document.querySelector('iframe[src*="captcha"],iframe[src*="recaptcha"],[data-testid*="captcha"],input[name="approvals_code"],input[autocomplete="one-time-code"]')
 };

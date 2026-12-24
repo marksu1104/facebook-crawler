@@ -205,3 +205,25 @@ test('the author is the first linked name, not a place or tagged friend after it
   assert.equal(names('<a href="/a">甲</a> 和 <a href="/b">乙</a> 在一起'),'甲');
   assert.equal(names('<a href="/a"><img alt=""></a><a href="/a">甲</a>'),'甲');
 });
+
+const snapshotScript=fs.readFileSync(path.resolve(__dirname,'../app/pilot_browser.py'),'utf8').match(/SNAPSHOT = r"""([\s\S]*?)"""/)[1];
+function snapshot(markup) {
+  const {window}=new JSDOM(markup,{url:group,runScripts:'outside-only'});
+  Object.defineProperty(window.HTMLElement.prototype,'innerText',{get(){return this.textContent;}});
+  try { return window.Function(snapshotScript)(); } finally { window.close(); }
+}
+
+test('page notices are read without the text written by group members',()=>{
+  const notice='你暫時無法使用此功能';
+  const posts=`<div role="feed"><div>貼文：${notice}</div></div><div><div role="article">置頂：${notice}</div><div data-ad-preview="message">${notice}</div></div>`;
+  assert.equal(snapshot(`<div><h1>社團首頁</h1>${posts}</div>`).text.includes(notice),false);
+  assert.ok(snapshot(`<div><h1>社團首頁</h1>${posts}<div role="dialog"><p>${notice}</p></div></div>`).text.includes(notice));
+  assert.ok(snapshot(`<main><p>${notice}</p></main>`).text.includes(notice));
+  assert.equal(snapshot(`<div>${posts}</div><script type="application/json">"${notice}"</script><div style="display:none">${notice}</div>`).text.includes(notice),false);
+});
+
+test('the notice text never ends in half an emoji',()=>{
+  const text=snapshot(`<p>${'字'.repeat(19999)}🏐</p>`).text;
+  assert.equal(text.length,19999);
+  assert.ok(snapshot(`<p>${'字'.repeat(19998)}🏐後面</p>`).text.endsWith('🏐'));
+});
