@@ -54,7 +54,10 @@ def main():
                 threading.Event().wait(0.1)
         threading.Thread(target=open_ready, daemon=True).start()
     print(f"Single-group pilot: {url}\nNo Facebook or Telegram requests start until you use the controls.", flush=True)
-    server.run()
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass  # Uvicorn repeats Ctrl+C after it has already shut down cleanly.
 
 
 if __name__ == "__main__":

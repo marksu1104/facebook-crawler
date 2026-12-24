@@ -208,7 +208,7 @@ def test_ctrl_c_waits_for_the_app_to_close_the_browser(tmp_path):
     (tmp_path / ".venv/requirements.sha256").write_text(
         hashlib.sha256(requirements.read_bytes()).hexdigest().upper(), encoding="ascii")
     (tmp_path / "verify.py").write_text(
-        "import pathlib, time\nprint('ready', flush=True)\ntry:\n    time.sleep(30)\n"
+        "import pathlib, time\ntry:\n    print('ready', flush=True)\n    time.sleep(30)\n"
         "except KeyboardInterrupt:\n    time.sleep(1)\n    pathlib.Path('closed').touch()\n", encoding="utf-8")
     process = subprocess.Popen([sys.executable, str(tmp_path / "start.py")], stdout=subprocess.PIPE, start_new_session=True)
     try:
