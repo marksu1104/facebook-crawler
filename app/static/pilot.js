@@ -150,12 +150,22 @@
     }
     if (busy) {
       const reading = status.phase === 'checking' || status.phase === 'reading';
-      return {...base, disabled: true, title: reading ? '正在載入更多貼文' : '正在處理，請稍候', description: reading ? '讀取完成後，會在下方顯示貼文、符合原因與原文連結。' : sanitize(status.message || '正在等待本機程式完成操作。'), label: reading ? '讀取貼文中…' : '處理中…'};
+      const title = reading ? '正在載入更多貼文' : '正在處理，請稍候';
+      const description = reading ? '讀取完成後，會在下方顯示貼文、符合原因與原文連結。' : sanitize(status.message || '正在等待本機程式完成操作。');
+      if (status.auto_running) {
+        return {...base, title, description, label: '停止追蹤', action: 'stop-auto', disabled: state.actionBusy};
+      }
+      return {...base, title, description, label: reading ? '讀取貼文中…' : '處理中…', disabled: true};
     }
     if (state.dirty) {
       return {...base, title: '把想追蹤的條件儲存下來', description: '來源、關鍵字或通知設定已變更。儲存後，就能依照新設定繼續下一步。', label: '儲存設定', action: 'save', note: '修改內容只會在按下儲存後套用'};
     }
     if (status.phase === 'paused' || status.phase === 'error') {
+      if (status.pause_reason === 'telegram') {
+        return {...base, title: '追蹤已暫停，請檢查 Telegram 通知',
+          description: sanitize(status.message || '請檢查 Bot Token 和接收通知的私人聊天。'),
+          label: '開啟通知設定', action: 'telegram', note: '發送測試訊息成功後，再開始追蹤。'};
+      }
       return {...base, title: '追蹤已暫停，請確認 Facebook 狀態', description: sanitize(status.message || '請在追蹤視窗親自完成登入或驗證，再回來確認。'), label: status.browser_open ? '確認登入／限制已處理' : '重新開啟追蹤視窗', action: status.browser_open ? 'confirm-browser' : 'open-browser'};
     }
     if (status.auto_running) {
@@ -440,8 +450,10 @@
     else if (name === 'source') $('group-url').focus();
     else if (name === 'telegram') {
       $('telegram-details').open = true;
-      const target = state.data?.settings?.telegram_configured ? 'telegram-chat-id' : 'telegram-token';
-      $(target).focus();
+      const settings = state.data?.settings;
+      if (!settings?.telegram_configured) $('telegram-token').focus();
+      else if (!String(settings.telegram_chat_id || '').trim()) $('telegram-chat-id').focus();
+      else $('test-telegram').focus();
     } else if (commands[name] && !$(name).disabled) commands[name]();
   });
   $('refresh-state').addEventListener('click', refresh);

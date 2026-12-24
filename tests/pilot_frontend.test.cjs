@@ -46,7 +46,10 @@ async function setup({settings={},status={},posts=[],events=[],failures={}} = {}
     else if (url.pathname==='/api/check') {db.status.baseline_ready=true;data={queued:true};}
     else if (url.pathname==='/api/auto/start') {db.status.auto_running=true;data={ok:true};}
     else if (url.pathname==='/api/auto/stop') {db.status.auto_running=false;data={ok:true};}
-    else if (url.pathname==='/api/telegram/test'||/^\/api\/posts\/[^/]+\/test-notification$/.test(url.pathname)) data={queued:true};
+    else if (url.pathname==='/api/telegram/test') {
+      if (db.status.pause_reason==='telegram') Object.assign(db.status,{phase:'ready',pause_reason:null});
+      data={ok:true};
+    } else if (/^\/api\/posts\/[^/]+\/test-notification$/.test(url.pathname)) data={queued:true};
     else if (url.pathname==='/api/shutdown') data={ok:true};
     else throw new Error(`Unexpected request: ${method} ${url.pathname}`);
     return {ok:true,json:async()=>structuredClone(data)};
@@ -123,6 +126,24 @@ test('retrying a continuous run still offers a stop action and shows the next ch
     assert.equal(app.document.getElementById('next-action').disabled,false);
     assert.deepEqual(app.errors,[]);
   } finally {await app.close();}
+});
+
+test('automatic reading keeps the main stop action available until a stop request is in flight',async()=>{
+  const app=await setup({status:{phase:'checking',auto_running:true,browser_open:true,
+    group_confirmed:true,baseline_ready:true,pending:['check']}});
+  try {
+    const next=app.document.getElementById('next-action');
+    assert.equal(app.document.getElementById('workflow-title').textContent,'正在載入更多貼文');
+    assert.equal(next.dataset.action,'stop-auto');
+    assert.match(next.textContent,/停止追蹤/);
+    assert.equal(next.disabled,false);
+    next.click();
+    assert.equal(next.disabled,true);
+    next.click();
+    await until(()=>next.dataset.action==='');
+    assert.deepEqual(app.calls.filter(call=>call.method==='POST').map(call=>call.path),['/api/auto/stop']);
+    assert.deepEqual(app.errors,[]);
+  } finally { await app.close(); }
 });
 
 test('settings submit parses generic rules and sends token only on explicit save',async()=>{
@@ -299,6 +320,31 @@ test('restriction state prevents read and automatic restart while permitting exp
     assert.equal(app.document.getElementById('start-auto').disabled,true);
     assert.equal(app.document.getElementById('confirm-browser').disabled,false);
     assert.equal(app.document.getElementById('confirm-browser').textContent,'確認登入／限制已處理');
+    assert.deepEqual(app.errors,[]);
+  } finally { await app.close(); }
+});
+
+test('Telegram failure directs the user to notification settings until a successful test',async()=>{
+  const app=await setup({settings:{telegram_configured:true,telegram_chat_id:'1001'},posts:[samplePost],
+    status:{phase:'paused',pause_reason:'telegram',message:'Telegram 拒絕發送通知',
+      browser_open:true,group_confirmed:true,baseline_ready:true}});
+  try {
+    const get=id=>app.document.getElementById(id);
+    assert.match(get('workflow-title').textContent,/Telegram/);
+    assert.equal(get('workflow-description').textContent,'Telegram 拒絕發送通知');
+    assert.equal(get('next-action').dataset.action,'telegram');
+    get('next-action').click();
+    assert.equal(get('telegram-details').open,true);
+    assert.equal(app.document.activeElement,get('test-telegram'));
+    edit(app,'telegram-chat-id','1002');
+    get('next-action').click();
+    await until(()=>get('next-action').dataset.action==='telegram');
+    assert.equal(app.db.settings.telegram_chat_id,'1002');
+    get('test-telegram').click();
+    await until(()=>get('next-action').dataset.action==='start-auto');
+    assert.deepEqual(app.calls.filter(call=>call.method==='POST').map(call=>call.path),[
+      '/api/settings','/api/telegram/test'
+    ]);
     assert.deepEqual(app.errors,[]);
   } finally { await app.close(); }
 });

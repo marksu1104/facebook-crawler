@@ -143,6 +143,9 @@ class PilotDatabase:
                 CREATE TABLE IF NOT EXISTS baselines (
                     group_url TEXT PRIMARY KEY, scope TEXT NOT NULL, established_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS source_groups (
+                    source_url TEXT PRIMARY KEY, group_url TEXT NOT NULL
+                );
                 UPDATE posts SET notification_status='unknown',error='前次執行在發送途中結束，送達狀態不明；未自動重送。'
                     WHERE notification_status='sending';
             """)
@@ -176,6 +179,13 @@ class PilotDatabase:
     def clear_token(self):
         with self.connect() as db:
             db.execute("DELETE FROM secrets WHERE name='telegram'")
+
+    def history_group(self, source_url):
+        if "/share/g/" not in source_url:
+            return source_url or None
+        with self.connect() as db:
+            row = db.execute("SELECT group_url FROM source_groups WHERE source_url=?", (source_url,)).fetchone()
+        return row["group_url"] if row else None
 
     def save_settings(self, values, reclassify_group=None, encrypted_token=None, hold_pending=False):
         clean = {key: value for key, value in values.items() if key != "telegram_token"}
@@ -223,9 +233,11 @@ class PilotDatabase:
             db.execute("UPDATE posts SET matched=?,hits=?,notification_status=? WHERE id=?",
                        (matched, json.dumps(hits, ensure_ascii=False), delivery_status, row["id"]))
 
-    def reclassify(self, group, settings):
+    def reclassify(self, group, settings, *, confirmed_source=None):
         with self.connect() as db:
             self._reclassify(db, group, settings)
+            if confirmed_source and "/share/g/" in confirmed_source:
+                db.execute("INSERT OR REPLACE INTO source_groups VALUES(?,?)", (confirmed_source, group))
 
     def event(self, message, level="info"):
         with self.connect() as db:
@@ -321,9 +333,10 @@ class Pilot:
         self.cooldown = 0.0
         self.telegram_due = 0.0
         self.group = None
+        self.history_group = self.db.history_group(self.settings["group_url"])
         self.baseline = False
         self.preview_order = []
-        self.latched = False
+        self.pause_reason = None
         self.auto = False
         self.remaining = 0
         self.deadline = 0.0
@@ -334,6 +347,10 @@ class Pilot:
         self.phase = "idle"
         self.message = "先儲存設定，開啟社團視窗並親自登入。尚未進行自動讀取。"
         self.thread = threading.Thread(target=self._loop, name="supervised-pilot", daemon=True)
+
+    @property
+    def latched(self):
+        return self.pause_reason is not None
 
     def start(self):
         self.thread.start()
@@ -354,9 +371,9 @@ class Pilot:
                         "telegram_token_saved": self.db.saved_token() is not None,
                         "telegram_storage_supported": self.token_cipher.supported,
                         "telegram_storage_error": self.token_storage_error}
-            status = {"phase": self.phase, "message": self.message,
+            status = {"phase": self.phase, "message": self.message, "pause_reason": self.pause_reason,
                       "browser_open": self.browser.driver is not None,
-                      "group_confirmed": bool(self.group) and not self.latched,
+                      "group_confirmed": bool(self.group) and self.pause_reason != "browser",
                       "resolved_group_url": self.group, "baseline_ready": self.baseline,
                       "auto_running": self.auto, "remaining_checks": self.remaining if self.deadline else None,
                       "started_at": self.started_at, "consecutive_failures": self.consecutive_failures,
@@ -366,8 +383,7 @@ class Pilot:
                       "last_checked": self.last_checked,
                       "preview_post_ids": list(self.preview_order),
                       "scan_summary": dict(getattr(self.browser, "scan_summary", {}))}
-            group = self.group
-            posts = self.db.posts(group)
+            posts = self.db.posts(self.history_group)
             for post in posts:
                 post["author_excluded"] = author_is_excluded(post["author"], settings)
         return {"settings": settings, "status": status, "posts": posts, "events": self.db.events()}
@@ -390,12 +406,15 @@ class Pilot:
             changed_scope = any(values[key] != self.settings[key] for key in
                                 ("group_url", "keywords", "excludes", "excluded_authors", "match_mode", "max_posts_per_check"))
             group_changed = values["group_url"] != self.settings["group_url"]
+            history_group = self.db.history_group(values["group_url"]) if group_changed else self.history_group
             delivery_changed = (values["telegram_chat_id"] != self.settings["telegram_chat_id"] or
                                 (bool(proposed_token) and proposed_token != self.token))
-            self.db.save_settings(values, reclassify_group=self.group if changed_scope and not group_changed else None,
+            self.db.save_settings(values, reclassify_group=history_group if changed_scope else None,
                                   encrypted_token=encrypted_token, hold_pending=changed_scope or delivery_changed)
             if group_changed:
                 self.group = None
+                self.history_group = history_group
+                self.last_checked = None
                 self.preview_order = []
             if changed_scope:
                 self.baseline = False
@@ -416,6 +435,8 @@ class Pilot:
         return self.state()
 
     def _require_ready(self):
+        if self.pause_reason == "telegram":
+            raise PilotBusy("請到手機通知設定發送測試訊息，成功後再繼續追蹤。")
         if self.latched:
             raise PilotBusy("追蹤已因異常暫停。請親自處理頁面，再按確認登入／限制已處理。")
         if not self.group or self.browser.driver is None:
@@ -486,12 +507,12 @@ class Pilot:
                 self.phase, self.message = "ready" if self.group else "idle", "已停止追蹤；進行中的載入會在可中止時停止。"
         return {"ok": True}
 
-    def _pause(self, message):
+    def _pause(self, message, *, reason="browser"):
         with self.lock:
             self.auto = False
             self.cancel.set()
             self.generation += 1
-            self.latched = True
+            self.pause_reason = reason
             self.phase, self.message = "paused", message
         self.event(message, "error")
 
@@ -509,10 +530,10 @@ class Pilot:
                 self.pending.add("check")
                 self.queue.put(("check", self.generation, True))
 
-    def _recover(self, message, scheduled):
+    def _recover(self, message, scheduled, *, reason="browser"):
         with self.lock:
             if not scheduled or not self.auto or self.settings["tracking_mode"] != "continuous":
-                self._pause(message)
+                self._pause(message, reason=reason)
                 return
             self.consecutive_failures += 1
             delay = max(self.settings["interval_seconds"], min(3600, 60 * 2 ** min(self.consecutive_failures - 1, 6)))
@@ -551,12 +572,12 @@ class Pilot:
                 except PilotTransientError as exc:
                     self._recover(str(exc), scheduled)
                 except TelegramRateLimited:
-                    self._recover("Telegram 要求冷卻，未送出的貼文已保留。", scheduled)
+                    self._recover("Telegram 要求冷卻，未送出的貼文已保留。", scheduled, reason="telegram")
                 except TelegramError as exc:
                     if exc.code is None or exc.code >= 500:
-                        self._recover("Telegram 連線暫時異常，請核對送達狀態未明的通知。", scheduled)
+                        self._recover("Telegram 連線暫時異常，請核對送達狀態未明的通知。", scheduled, reason="telegram")
                     else:
-                        self._pause(str(exc))
+                        self._pause(str(exc), reason="telegram")
                 except PilotBrowserError as exc:
                     self._pause(str(exc))
                 except Exception:
@@ -593,13 +614,19 @@ class Pilot:
                 self.phase, self.message = "idle", "追蹤瀏覽器已關閉，獨立登入狀態保留在本機。"
             return
         if action == "confirm":
-            group = self.browser.confirm(self.settings["group_url"], self.group)
-            self.db.reclassify(group, self.settings)
+            source = self.settings["group_url"]
+            group = self.browser.confirm(source, self.group)
+            self.db.reclassify(group, self.settings, confirmed_source=source)
             with self.lock:
-                self.group, self.latched = group, False
+                self.group = group
+                self.history_group = group
                 self.baseline = self.db.has_baseline(group, self.settings)
-                self.phase = "ready"
-                self.message = "已確認社團，沿用上次追蹤起點與去重紀錄。" if self.baseline else "已確認目前社團。首次請讀取頁面建立基準。"
+                if self.pause_reason == "telegram":
+                    self.phase, self.message = "paused", "已確認社團。請到手機通知設定發送測試訊息。"
+                else:
+                    self.pause_reason = None
+                    self.phase = "ready"
+                    self.message = "已確認社團，沿用上次追蹤起點與去重紀錄。" if self.baseline else "已確認目前社團。首次請讀取頁面建立基準。"
             self.event("已由使用者確認登入與社團頁面。")
             return
         self._check()
@@ -697,6 +724,14 @@ class Pilot:
             client = self._client()
             now = format_time(timestamp(), self.settings["notification_timezone"])
             self._telegram_call(lambda: client.send_text(f"社團追蹤｜本機測試通知\n通知時間 {now}\n時區 {self.settings['notification_timezone']}\n這是你在設定頁主動發送的測試訊息。"))
+            with self.lock:
+                if self.pause_reason == "telegram":
+                    self.pause_reason = None
+                    if self.group and self.browser.driver is not None:
+                        self.phase = "ready"
+                    else:
+                        self.phase = "awaiting_login" if self.browser.driver is not None else "idle"
+                    self.message = "Telegram 測試訊息已送出。"
             self.event("已主動發送一則 Telegram 連線測試訊息。")
             return {"ok": True}
 
@@ -733,7 +768,7 @@ class Pilot:
     def test_post(self, identity):
         with self._telegram_action("telegram-post-test"):
             post = self.db.post(identity)
-            if post is None or post["group_url"] != self.group:
+            if post is None or post["group_url"] != self.history_group:
                 raise PilotBusy("找不到目前社團的這篇貼文。")
             self._deliver_post(post, explicit_test=True)
             self.event("已依使用者選擇發送一篇貼文的測試通知。")
@@ -767,7 +802,9 @@ def create_pilot_app(data_dir=None, pilot_factory=Pilot):
     @app.exception_handler(TelegramError)
     async def telegram_error(request, exc):
         if isinstance(exc, TelegramRateLimited):
-            pilot._pause("Telegram 要求冷卻，追蹤已暫停。請等待後再操作。")
+            with pilot.lock:
+                if pilot.pause_reason != "browser":
+                    pilot._pause("Telegram 要求冷卻，請等待後再發送測試訊息。", reason="telegram")
         return JSONResponse({"detail": str(exc)}, status_code=429 if isinstance(exc, TelegramRateLimited) else 400)
 
     @app.exception_handler(TokenStorageError)

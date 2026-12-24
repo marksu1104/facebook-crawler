@@ -448,6 +448,32 @@ def test_partial_digest_failure_preserves_unsent_posts_without_replaying_sent_or
     assert all(link in first_text and link not in remaining_text for link in sent_links)
 
 
+@pytest.mark.parametrize("source_url", [GROUP, "https://www.facebook.com/share/g/exampleGroup123/"])
+def test_history_remains_available_offline_only_for_the_selected_group(session, source_url):
+    ready(session, group_url=source_url)
+    client, pilot, _, telegram, clock, path = session
+    assert client.post("/api/browser/close").status_code == 202
+    until(lambda: not pilot.pending)
+    state = client.get("/api/state").json()
+    assert not state["status"]["browser_open"] and not state["status"]["group_confirmed"]
+    assert [post["post_id"] for post in state["posts"]] == ["1"]
+    assert client.post("/api/auto/start").status_code == 409
+    assert client.post("/api/check").status_code == 409
+
+    restarted = Pilot(path, FakeBrowser(), telegram.client, clock)
+    assert [post["post_id"] for post in restarted.state()["posts"]] == ["1"]
+    assert not restarted.state()["status"]["group_confirmed"]
+    changed = client.post("/api/settings", json={**pilot.settings, "keywords": ["不符合"]})
+    assert changed.status_code == 200
+    assert not changed.json()["posts"][0]["matched"]
+
+    post_id = state["posts"][0]["id"]
+    switched = client.post("/api/settings", json={**pilot.settings, "group_url": "https://www.facebook.com/groups/999999"})
+    assert switched.status_code == 200 and switched.json()["posts"] == []
+    assert client.post(f"/api/posts/{post_id}/test-notification").status_code == 409
+    assert telegram.calls == []
+
+
 def test_restart_restores_baseline_and_sends_new_posts_since_previous_run(session):
     ready(session)
     client, pilot, browser, telegram, clock, path = session
@@ -549,23 +575,33 @@ def test_stop_prevents_a_queued_check_and_auto_send_dispatch(tmp_path):
         pilot.close()
 
 
-def test_network_failure_marks_delivery_unknown_pauses_and_never_retries(session):
+@pytest.mark.parametrize("error_code", [None, 403])
+def test_telegram_failure_requires_a_successful_test_without_replaying_unknown_delivery(session, error_code):
     ready(session)
     client, pilot, browser, telegram, clock, path = session
     browser.posts.append(source("2"))
-    telegram.error = TelegramError("無法連線")
+    telegram.error = TelegramError("無法發送通知", code=error_code)
     clock.advance()
     client.post("/api/check")
     until(lambda: not pilot.pending)
-    assert pilot.latched
+    paused = client.get("/api/state").json()["status"]
+    assert paused["phase"] == "paused" and paused["pause_reason"] == "telegram"
+    assert paused["group_confirmed"]
     assert next(p for p in pilot.db.posts(GROUP) if p["post_id"] == "2")["notification_status"] == "unknown"
+    clock.advance(2)
+    assert client.post("/api/telegram/test").status_code == 400
+    assert pilot.pause_reason == "telegram"
+    assert client.post("/api/browser/confirm").status_code == 202
+    until(lambda: not pilot.pending)
+    assert client.post("/api/auto/start").status_code == 409
     telegram.error = None
-    client.post("/api/browser/confirm")
-    until(lambda: not pilot.pending)
+    clock.advance(2)
+    assert client.post("/api/telegram/test").status_code == 200
+    assert pilot.pause_reason is None and pilot.phase == "ready"
     clock.advance()
-    client.post("/api/check")
+    assert client.post("/api/check").status_code == 202
     until(lambda: not pilot.pending)
-    assert telegram.calls == []
+    assert len(telegram.calls) == 1 and "本機測試通知" in telegram.calls[0]["text"]
 
 
 def test_new_matching_posts_are_combined_and_all_marked_sent(session):
