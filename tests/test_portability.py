@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -165,3 +166,58 @@ def test_portable_launcher_starts_api_and_shuts_down_cleanly(tmp_path):
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("failure", [subprocess.CalledProcessError(1, "venv"), KeyboardInterrupt()])
+def test_failed_environment_creation_leaves_nothing_that_blocks_the_next_launch(tmp_path, monkeypatch, failure):
+    (tmp_path / "requirements.txt").write_text("example==1.0\n", encoding="ascii")
+
+    def create_then_fail(command, **kwargs):
+        executable = tmp_path / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        raise failure
+
+    monkeypatch.setattr(start.subprocess, "run", create_then_fail)
+    with pytest.raises(type(failure)):
+        start.prepare_environment(tmp_path)
+    assert not (tmp_path / ".venv").exists()
+
+
+def test_environment_without_pip_explains_what_to_do(tmp_path, monkeypatch):
+    environment, _ = prepared_environment(tmp_path)
+
+    def no_pip(command, check=False, **kwargs):
+        if check:
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(start.subprocess, "run", no_pip)
+    with pytest.raises(RuntimeError, match="python3-venv"):
+        start.prepare_environment(tmp_path)
+    assert environment.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sends Ctrl+C to a POSIX process group")
+def test_ctrl_c_waits_for_the_app_to_close_the_browser(tmp_path):
+    (tmp_path / "start.py").write_bytes((ROOT / "start.py").read_bytes())
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("example==1.0\n", encoding="ascii")
+    (tmp_path / ".venv/bin").mkdir(parents=True)
+    (tmp_path / ".venv/bin/python").symlink_to(sys.executable)
+    (tmp_path / ".venv/requirements.sha256").write_text(
+        hashlib.sha256(requirements.read_bytes()).hexdigest().upper(), encoding="ascii")
+    (tmp_path / "verify.py").write_text(
+        "import pathlib, time\nprint('ready', flush=True)\ntry:\n    time.sleep(30)\n"
+        "except KeyboardInterrupt:\n    time.sleep(1)\n    pathlib.Path('closed').touch()\n", encoding="utf-8")
+    process = subprocess.Popen([sys.executable, str(tmp_path / "start.py")], stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        assert process.stdout.readline().strip() == b"ready"
+        os.killpg(process.pid, signal.SIGINT)
+        assert process.wait(timeout=10) == 130
+        assert (tmp_path / "closed").exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdout.close()
