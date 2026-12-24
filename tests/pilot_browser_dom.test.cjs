@@ -198,3 +198,10 @@ test('nearest preceding author heading excludes an earlier header in the same co
   assert.equal(posts[0].author,'目前作者');
   assert.equal(posts[0].url,group+'/posts/current/');
 });
+
+test('the author is the first linked name, not a place or tagged friend after it',()=>{
+  const names=heading=>extract(`<div><h3>${heading}</h3>${link('p1')}${message('臨打缺人')}</div>`)[0].author;
+  assert.equal(names('<a href="/a">甲</a> 在 <a href="/pages/gym">大安國小</a>'),'甲');
+  assert.equal(names('<a href="/a">甲</a> 和 <a href="/b">乙</a> 在一起'),'甲');
+  assert.equal(names('<a href="/a"><img alt=""></a><a href="/a">甲</a>'),'甲');
+});

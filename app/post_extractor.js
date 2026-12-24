@@ -95,8 +95,8 @@ function authorFrom(boundary, body) {
   if (!heading) return '';
   const authors = [...heading.querySelectorAll('a')]
     .filter(anchor => headerElement(anchor, body) && renderedText(anchor));
-  const author = authors[authors.length - 1];
-  return renderedText(author);
+  // Places and tagged friends follow the author in the same heading.
+  return renderedText(authors[0]);
 }
 
 const results = [];
