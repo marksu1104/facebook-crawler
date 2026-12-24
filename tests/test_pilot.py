@@ -1342,3 +1342,26 @@ def test_collapsed_reread_keeps_the_full_text_and_its_queued_notification(tmp_pa
     assert not inserted and again["content"] == full and again["notification_status"] == "pending"
     edited, _ = database.observe(GROUP, source("1", "已滿，謝謝大家"), settings, False)
     assert edited["content"] == "已滿，謝謝大家" and edited["notification_status"] == "not_matched"
+
+
+def test_saving_settings_while_key_storage_is_unavailable_keeps_the_saved_token(tmp_path):
+    class LockedCipher(TestTokenCipher):
+        supported = False
+
+        def encrypt(self, token):
+            raise TokenStorageError("鑰匙圈無法使用")
+
+        decrypt = encrypt
+
+    telegram = Transport()
+    body = PilotSettings(group_url=GROUP, telegram_token=TOKEN, telegram_chat_id=CHAT)
+    Pilot(tmp_path, FakeBrowser(), telegram.client).save_settings(body)
+    locked = Pilot(tmp_path, FakeBrowser(), telegram.client, token_cipher=LockedCipher())
+    assert locked.token == ""
+    # The page cannot offer the checkbox here, so it always sends False.
+    locked.save_settings(body.model_copy(update={"keywords": ["臨打"], "remember_telegram_token": False}))
+    assert locked.token == TOKEN and locked.db.saved_token() is not None
+    restored = Pilot(tmp_path, FakeBrowser(), telegram.client)
+    assert restored.token == TOKEN and restored.settings["keywords"] == ["臨打"]
+    restored.save_settings(body.model_copy(update={"remember_telegram_token": False}))
+    assert restored.db.saved_token() is None

@@ -404,6 +404,9 @@ class Pilot:
             if self.auto or self.pending:
                 raise PilotBusy("請先停止追蹤並等待目前操作結束，再儲存設定。")
             values = body.model_dump(exclude={"telegram_token"})
+            if not self.token_cipher.supported:
+                # The checkbox is disabled then, so its value is not a request to forget the token.
+                values["remember_telegram_token"] = self.settings["remember_telegram_token"]
             if (values["group_url"] != self.settings["group_url"] or values["browser"] != self.settings["browser"]) and self.browser.driver is not None:
                 raise PilotBusy("更換社團或瀏覽器前，請先關閉追蹤瀏覽器。")
             proposed_token = body.telegram_token.get_secret_value().strip() if body.telegram_token else ""
@@ -412,7 +415,7 @@ class Pilot:
                 # Validate locally; this does not call Telegram.
                 self.telegram_factory(token, values["telegram_chat_id"] or None)
             encrypted_token = None
-            if values["remember_telegram_token"] and token:
+            if values["remember_telegram_token"] and token and self.token_cipher.supported:
                 encrypted_token = self.token_cipher.encrypt(token)
             changed_scope = any(values[key] != self.settings[key] for key in
                                 ("group_url", "keywords", "excludes", "excluded_authors", "match_mode", "max_posts_per_check"))
