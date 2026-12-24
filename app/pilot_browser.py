@@ -136,13 +136,17 @@ def post_belongs_to_group(value, expected_group):
         return False
 
 
+# Facebook ends a collapsed post with one of these.
+COLLAPSED = re.compile(r"(?:查看更多|顯示更多|See more)\s*$", re.I)
+
+
 def consistent_post_content(left, right):
     """Compare bodies only after both sources prove the very same post ID."""
     normalize = lambda value: re.sub(r"[\s\u200b-\u200f\ufeff]", "", value)
     if normalize(left) == normalize(right):
         return True
     for visible, full in ((left, right), (right, left)):
-        excerpt = re.sub(r"(?:查看更多|顯示更多|See more)\s*$", "", visible, flags=re.I)
+        excerpt = COLLAPSED.sub("", visible)
         if excerpt == visible:
             continue
         excerpt = re.sub(r"(?:…|\.{3})\s*$", "", excerpt.strip())

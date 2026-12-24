@@ -1330,3 +1330,15 @@ def test_background_page_is_not_reported_as_a_success_when_activation_is_unsuppo
     with pytest.raises(NeedsUserAction, match="背景"):
         browser.collect(GROUP, ImmediateCancel())
     assert driver.extractions == 0
+
+
+def test_collapsed_reread_keeps_the_full_text_and_its_queued_notification(tmp_path):
+    database = PilotDatabase(tmp_path / "pilot.sqlite3")
+    settings = PilotSettings(group_url=GROUP, keywords=["臨打"]).model_dump()
+    full = "🏐12/25(四) 大安國小\n19:00 開始，費用 200\n臨打缺二"
+    queued, _ = database.observe(GROUP, source("1", full), settings, False)
+    assert queued["notification_status"] == "pending"
+    again, inserted = database.observe(GROUP, source("1", "12/25(四) 大安國小\n… 查看更多"), settings, False)
+    assert not inserted and again["content"] == full and again["notification_status"] == "pending"
+    edited, _ = database.observe(GROUP, source("1", "已滿，謝謝大家"), settings, False)
+    assert edited["content"] == "已滿，謝謝大家" and edited["notification_status"] == "not_matched"

@@ -20,7 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .models import author_is_excluded, match_keywords
 from .notifications import build_digests, format_time, normalize_published_at
-from .pilot_browser import PilotBrowser, PilotBrowserError, PilotCancelled, PilotTransientError, pilot_group_url
+from .pilot_browser import COLLAPSED, PilotBrowser, PilotBrowserError, PilotCancelled, PilotTransientError, pilot_group_url
 from .telegram import TelegramClient, TelegramError, TelegramRateLimited
 from .token_store import TokenStorageError, default_token_cipher, token_storage_supported
 
@@ -260,16 +260,19 @@ class PilotDatabase:
         identity = hashlib.sha256((group + "\n" + post_id).encode()).hexdigest()[:32]
         published = "" if post.get("timestamp_conflict") else normalize_published_at(post.get("published_at", ""))
         with self.connect() as db:
-            author = str(post.get("author") or "").strip()
-            if not author:
-                previous = db.execute("SELECT author FROM posts WHERE id=?", (identity,)).fetchone()
-                author = previous["author"] if previous else ""
-            matched, hits = match_keywords(post["content"], task, author)
+            author, content = str(post.get("author") or "").strip(), post["content"]
+            previous = db.execute("SELECT author,content FROM posts WHERE id=?", (identity,)).fetchone()
+            if previous:
+                author = author or previous["author"]
+                # A collapsed reread says nothing new; it must not hide a keyword already found.
+                if COLLAPSED.search(content) and len(content) < len(previous["content"]):
+                    content = previous["content"]
+            matched, hits = match_keywords(content, task, author)
             status = "baseline" if baseline else "pending" if matched else "not_matched"
             result = db.execute("""INSERT OR IGNORE INTO posts
                 (id,group_url,post_id,author,content,url,posted_at,matched,hits,first_seen,is_baseline,notification_status,published_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (identity, group, post_id, author,
-                post["content"], post["url"], post.get("posted_at", ""), matched,
+                content, post["url"], post.get("posted_at", ""), matched,
                 json.dumps(hits, ensure_ascii=False), timestamp(), baseline, status, published))
             inserted = bool(result.rowcount)
             if not inserted:
@@ -277,7 +280,7 @@ class PilotDatabase:
                            published_at=CASE WHEN ? THEN '' WHEN ?<>'' THEN ? ELSE published_at END,
                            notification_status=CASE WHEN notification_status='pending' AND ?=0 THEN 'not_matched'
                                                     ELSE notification_status END WHERE id=?""",
-                           (author, post["content"], matched, json.dumps(hits, ensure_ascii=False), post.get("posted_at", ""), bool(post.get("timestamp_conflict")), published, published, matched, identity))
+                           (author, content, matched, json.dumps(hits, ensure_ascii=False), post.get("posted_at", ""), bool(post.get("timestamp_conflict")), published, published, matched, identity))
         return self.post(identity), inserted
 
     @staticmethod
