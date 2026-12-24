@@ -76,7 +76,7 @@
               <label for="tracking-mode">追蹤模式</label><select id="tracking-mode"><option value="continuous">持續追蹤，直到手動停止</option><option value="limited">限定次數與時間</option></select>
               <label for="interval-seconds">檢查間隔（秒）</label><input id="interval-seconds" type="number" value="120" min="60" max="3600" required>
               <div id="limited-settings" class="form-row" hidden><div><label for="max-checks">最多檢查次數</label><input id="max-checks" type="number" value="3" min="1" max="10" required></div><div><label for="duration-minutes">最長時間（分）</label><input id="duration-minutes" type="number" value="10" min="1" max="60" required></div></div>
-              <p class="help">持續模式適合連跑數天。載入逾時會延後重試，登入或驗證限制則暫停並等待你處理。</p>
+              <p class="help">持續模式適合連跑數天。載入逾時會延後重試，登入或驗證限制則暫停、通知手機，並等待你處理。</p>
               <label for="notification-timezone">通知與畫面時區</label><input id="notification-timezone" type="text" value="Asia/Taipei" required maxlength="80" placeholder="例如 Asia/Taipei">
               <p class="help">每輪新符合貼文會合併通知，附預覽與網址；超過訊息長度時自動分段。發文時間與首次偵測時間會分別標示。</p>
               <label for="browser">追蹤瀏覽器</label><select id="browser"><option value="auto">自動選擇</option><option value="edge">Microsoft Edge</option><option value="chrome">Google Chrome</option></select>

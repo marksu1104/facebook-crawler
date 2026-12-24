@@ -74,6 +74,13 @@ class PilotTransientError(PilotBrowserError):
     """A bounded retry may recover while the confirmed group remains accessible."""
 
 
+class PilotOffline(PilotTransientError):
+    """The window shows Chromium's own error page because the site could not be reached."""
+
+    def __init__(self):
+        super().__init__("追蹤視窗目前連不上網路。若要手動繼續，請先重新整理追蹤視窗。")
+
+
 class PilotCancelled(PilotBrowserError):
     pass
 
@@ -137,6 +144,8 @@ def consistent_post_content(left, right):
 
 
 def check_snapshot(snapshot: dict) -> None:
+    if str(snapshot.get("url", "")).startswith("chrome-error:"):
+        raise PilotOffline()
     try:
         parts = facebook_parts(snapshot.get("url", ""))
     except ValueError as exc:
@@ -280,12 +289,19 @@ class PilotBrowser:
         from selenium.webdriver.support.ui import WebDriverWait
 
         max_posts = max(1, min(50, int(max_posts)))
-        self.confirm(expected_group, expected_group)
+        offline = False
+        try:
+            self.confirm(expected_group, expected_group)
+        except PilotOffline:
+            if not refresh:
+                raise
+            offline = True
         if cancel.is_set():
             raise PilotCancelled("檢查已取消。")
         self._keep_page_active()
-        self.confirm(expected_group, expected_group)
-        if self.last_visibility == "hidden":
+        if not offline:
+            self.confirm(expected_group, expected_group)
+        if not offline and self.last_visibility == "hidden":
             self.background_loading = False
             raise NeedsUserAction("瀏覽器暫停了背景頁面載入。請把追蹤視窗切到前景，再確認後讀取。")
         try:
@@ -298,11 +314,18 @@ class PilotBrowser:
                 self._cached_posts = {}
                 if self.traffic:
                     self.traffic.clear()
-                self.driver.refresh()
+                if offline:
+                    # An error page has no group to refresh, so open the confirmed one again.
+                    sorting = f"?sorting_setting={self.page_sort}" if self.page_sort else ""
+                    self.driver.get(expected_group + sorting)
+                else:
+                    self.driver.refresh()
             except TimeoutException:
                 self.confirm(expected_group, expected_group)
                 raise PilotTransientError("社團載入逾時。") from None
-            except Exception:
+            except Exception as exc:
+                if "net::ERR_" in str(exc):
+                    raise PilotOffline() from None
                 raise PilotBrowserError("重新載入失敗，已暫停；不會立即重試。") from None
         try:
             self.driver.execute_script(SCROLL_FEED, "top")

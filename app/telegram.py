@@ -3,25 +3,41 @@
 The caller owns credentials, recipient selection, consent and scheduling. This
 module never retries, logs requests, changes webhooks, or sends to group chats.
 """
+import errno
 import json
 import re
+import socket
+import ssl
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
 
 class TelegramError(Exception):
-    """An error safe to show in the local UI without exposing the bot token."""
+    """An error safe to show in the local UI without exposing the bot token.
 
-    def __init__(self, message: str, *, code: int | None = None):
+    not_sent is True only when the message certainly never arrived and sending it
+    again can work. A timeout stays False: the message may have been delivered.
+    """
+
+    def __init__(self, message: str, *, code: int | None = None, not_sent: bool = False):
         super().__init__(message)
         self.code = code
+        self.not_sent = not_sent
 
 
 class TelegramRateLimited(TelegramError):
     def __init__(self, retry_after: int):
         self.retry_after = retry_after
         super().__init__(f"Telegram 要求暫停發送，請至少等待 {retry_after} 秒後再試。", code=429)
+
+
+def _never_connected(exc: Exception) -> bool:
+    """Whether the request failed before any connection to Telegram existed."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else None
+    if isinstance(reason, (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)):
+        return True
+    return isinstance(reason, OSError) and reason.errno in {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN}
 
 
 def _private_chat_id(value) -> str:
@@ -104,7 +120,10 @@ class TelegramClient:
             409: "此 Bot 已有其他收訊設定，請確認使用的是這個工具專用的 Bot。",
         }
         message = messages.get(code, "Telegram 服務暫時無法完成請求，請稍後再試。")
-        raise TelegramError(message, code=code if type(code) is int else None) from None
+        # Other 400 errors reject the content itself, so repeating them would never succeed.
+        chat_missing = code == 400 and "chat not found" in str(data.get("description", "")).lower()
+        raise TelegramError(message, code=code if type(code) is int else None,
+                            not_sent=code in {401, 403, 404} or chat_missing) from None
 
     def _call(self, method: str, payload: dict):
         request = urllib.request.Request(
@@ -132,10 +151,11 @@ class TelegramClient:
             self._api_error(status, data, headers)
         except TelegramError:
             raise
-        except Exception:
+        except Exception as exc:
             # Transport exceptions often include the complete URL (and token).
             # Never expose their text or chained traceback to UI/log consumers.
-            raise TelegramError("無法連上 Telegram 或連線逾時，請檢查網路後再試。") from None
+            raise TelegramError("無法連上 Telegram 或連線逾時，請檢查網路後再試。",
+                                not_sent=_never_connected(exc)) from None
         if status >= 400 or data.get("ok") is not True:
             self._api_error(data.get("error_code", status), data, headers)
         return data.get("result")

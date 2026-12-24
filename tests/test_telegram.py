@@ -1,5 +1,8 @@
+import errno
 import io
 import json
+import socket
+import ssl
 import traceback
 import urllib.error
 
@@ -183,3 +186,34 @@ def test_unknown_send_outcome_is_explicit_not_retried():
     with pytest.raises(TelegramError, match="未確認訊息是否送出"):
         TelegramClient(TOKEN, 456, opener=transport).send_text("新貼文")
     assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("error,not_sent", [
+    (urllib.error.URLError(socket.gaierror(-2, "Name or service not known")), True),
+    (urllib.error.URLError(ConnectionRefusedError(111, "refused")), True),
+    (urllib.error.URLError(OSError(errno.ENETUNREACH, "unreachable")), True),
+    (urllib.error.URLError(ssl.SSLCertVerificationError("no local issuer")), True),
+    (urllib.error.URLError(TimeoutError("timed out")), False),
+    (TimeoutError("reply timed out"), False),
+    (ConnectionResetError(104, "reset"), False),
+])
+def test_only_failures_before_a_connection_count_as_not_sent(error, not_sent):
+    with pytest.raises(TelegramError) as caught:
+        TelegramClient(TOKEN, 456, opener=FakeTelegram(error=error)).send_text("測試")
+    assert caught.value.code is None and caught.value.not_sent is not_sent
+
+
+@pytest.mark.parametrize("code,description,not_sent", [
+    (401, "Unauthorized", True),
+    (403, "Forbidden: bot was blocked by the user", True),
+    (400, "Bad Request: chat not found", True),
+    (400, "Bad Request: can't parse entities", False),
+    (500, "Internal Server Error", False),
+])
+def test_rejections_that_settings_can_fix_count_as_not_sent(code, description, not_sent):
+    body = json.dumps({"ok": False, "error_code": code, "description": description}).encode()
+    error = urllib.error.HTTPError("https://api.telegram.org/", code, "", {}, io.BytesIO(body))
+    with pytest.raises(TelegramError) as caught:
+        TelegramClient(TOKEN, 456, opener=FakeTelegram(error=error)).send_text("測試")
+    assert caught.value.code == code and caught.value.not_sent is not_sent
+    assert description not in str(caught.value)

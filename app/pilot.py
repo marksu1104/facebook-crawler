@@ -32,6 +32,11 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def retry_delay(failures):
+    """Seconds to wait after consecutive failures: 1, 2, 4... minutes, at most one hour."""
+    return min(3600, 60 * 2 ** min(failures - 1, 6))
+
+
 class PilotSettings(BaseModel):
     group_url: str = ""
     browser: str = "auto"
@@ -344,6 +349,9 @@ class Pilot:
         self.last_checked = None
         self.started_at = None
         self.consecutive_failures = 0
+        self.alert = ""
+        self.alert_due = 0.0
+        self.alert_failures = 0
         self.phase = "idle"
         self.message = "先儲存設定，開啟社團視窗並親自登入。尚未進行自動讀取。"
         self.thread = threading.Thread(target=self._loop, name="supervised-pilot", daemon=True)
@@ -407,8 +415,9 @@ class Pilot:
                                 ("group_url", "keywords", "excludes", "excluded_authors", "match_mode", "max_posts_per_check"))
             group_changed = values["group_url"] != self.settings["group_url"]
             history_group = self.db.history_group(values["group_url"]) if group_changed else self.history_group
+            # The number before the colon identifies the bot, so a reissued token keeps the same recipient.
             delivery_changed = (values["telegram_chat_id"] != self.settings["telegram_chat_id"] or
-                                (bool(proposed_token) and proposed_token != self.token))
+                                (bool(proposed_token) and proposed_token.split(":")[0] != self.token.split(":")[0]))
             self.db.save_settings(values, reclassify_group=history_group if changed_scope else None,
                                   encrypted_token=encrypted_token, hold_pending=changed_scope or delivery_changed)
             if group_changed:
@@ -467,6 +476,8 @@ class Pilot:
                 raise PilotBusy("請先開啟追蹤瀏覽器。")
             if action == "close":
                 self.stop_auto()
+            # Someone is at the computer, so an unsent pause alert is no longer needed.
+            self.alert = ""
             self.pending.add(action)
             self.queue.put((action, self.generation, False))
         return {"queued": True}
@@ -509,12 +520,53 @@ class Pilot:
 
     def _pause(self, message, *, reason="browser"):
         with self.lock:
+            if self.auto:
+                self._queue_alert(message, reason)
             self.auto = False
             self.cancel.set()
             self.generation += 1
             self.pause_reason = reason
             self.phase, self.message = "paused", message
         self.event(message, "error")
+
+    def _queue_alert(self, message, reason):
+        paused_at = format_time(timestamp(), self.settings["notification_timezone"], with_offset=False)
+        steps = ("請在電腦的操作頁開啟通知設定，按「發送測試訊息」" if reason == "telegram"
+                 else "請在電腦上處理後，回操作頁完成確認")
+        self.alert = (f"⚠️ 社團追蹤已暫停\n{message}\n\n暫停時間 {paused_at}\n"
+                      f"目前不會檢查新貼文。{steps}，再按「開始追蹤」。")
+        self.alert_due = 0.0
+        self.alert_failures = 0
+
+    def _send_alert(self):
+        """Send the waiting pause alert from the worker thread.
+
+        Losing the network can itself pause tracking, so connection problems are
+        retried later. An error that Telegram will keep returning is only recorded.
+        """
+        with self.lock:
+            text = self.alert
+            if not text or self.clock() < max(self.alert_due, self.telegram_due):
+                return
+        try:
+            client = self._client()
+            self._telegram_call(lambda: client.send_text(text))
+            result, level = "已通知手機：追蹤已暫停。", "info"
+        except Cooldown:
+            return
+        except PilotBusy:
+            result, level = "無法通知手機追蹤已暫停：Telegram 尚未設定完成。", "error"
+        except TelegramError as exc:
+            if exc.code is None or exc.code == 429 or exc.code >= 500:
+                with self.lock:
+                    self.alert_failures += 1
+                    self.alert_due = self.clock() + retry_delay(self.alert_failures)
+                return
+            result, level = f"無法通知手機追蹤已暫停：{exc}", "error"
+        with self.lock:
+            if self.alert == text:
+                self.alert = ""
+        self.event(result, level)
 
     def _schedule(self):
         with self.lock:
@@ -536,7 +588,7 @@ class Pilot:
                 self._pause(message, reason=reason)
                 return
             self.consecutive_failures += 1
-            delay = max(self.settings["interval_seconds"], min(3600, 60 * 2 ** min(self.consecutive_failures - 1, 6)))
+            delay = max(self.settings["interval_seconds"], retry_delay(self.consecutive_failures))
             self.next_check = max(self.clock() + delay, self.cooldown, self.telegram_due)
             self.phase = "retrying"
             self.message = f"{message} 約 {int(self.next_check - self.clock())} 秒後再檢查。"
@@ -549,6 +601,7 @@ class Pilot:
                     action, generation, scheduled = self.queue.get(timeout=0.25)
                 except queue.Empty:
                     self._schedule()
+                    self._send_alert()
                     continue
                 try:
                     with self.lock:
@@ -575,7 +628,8 @@ class Pilot:
                     self._recover("Telegram 要求冷卻，未送出的貼文已保留。", scheduled, reason="telegram")
                 except TelegramError as exc:
                     if exc.code is None or exc.code >= 500:
-                        self._recover("Telegram 連線暫時異常，請核對送達狀態未明的通知。", scheduled, reason="telegram")
+                        advice = "未送出的通知會補送。" if exc.not_sent else "請核對送達狀態未明的通知。"
+                        self._recover("Telegram 連線暫時異常，" + advice, scheduled, reason="telegram")
                     else:
                         self._pause(str(exc), reason="telegram")
                 except PilotBrowserError as exc:
@@ -725,6 +779,7 @@ class Pilot:
             now = format_time(timestamp(), self.settings["notification_timezone"])
             self._telegram_call(lambda: client.send_text(f"社團追蹤｜本機測試通知\n通知時間 {now}\n時區 {self.settings['notification_timezone']}\n這是你在設定頁主動發送的測試訊息。"))
             with self.lock:
+                self.alert = ""
                 if self.pause_reason == "telegram":
                     self.pause_reason = None
                     if self.group and self.browser.driver is not None:
@@ -757,8 +812,10 @@ class Pilot:
                 if not explicit_test:
                     self.db.deliveries(identities, "pending", "Telegram 要求冷卻，等待下一次檢查。")
                 raise
-            except TelegramError:
-                if not explicit_test:
+            except TelegramError as exc:
+                if not explicit_test and exc.not_sent:
+                    self.db.deliveries(identities, "pending", "Telegram 沒有收到這則通知，恢復後會在下次檢查補送。")
+                elif not explicit_test:
                     self.db.deliveries(identities, "unknown", "Telegram 未確認送達，請核對；未自動重送這則通知。")
                 raise
             if not explicit_test:

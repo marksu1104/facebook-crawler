@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from app.browser import canonical_post_url
 from app.models import match_keywords
 from app.pilot import Cooldown, Pilot, PilotBusy, PilotDatabase, PilotSettings, create_pilot_app
-from app.pilot_browser import NeedsUserAction, PilotBrowser, PilotBrowserError, PilotTransientError, check_snapshot, pilot_group_url, post_belongs_to_group
+from app.pilot_browser import NeedsUserAction, PilotBrowser, PilotBrowserError, PilotOffline, PilotTransientError, check_snapshot, pilot_group_url, post_belongs_to_group
 from app.telegram import TelegramClient, TelegramError, TelegramRateLimited
 from app.token_store import TokenStorageError
 
@@ -398,6 +398,134 @@ def test_continuous_mode_retries_a_transient_page_timeout_with_backoff(session):
     assert pilot.auto and pilot.consecutive_failures == 0
 
 
+def pause_while_tracking(session, telegram_error=None):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    browser.error = NeedsUserAction("需要你手動完成 Facebook 登入或驗證；自動追蹤已暫停。")
+    telegram.error = telegram_error
+    clock.advance()
+    assert client.post("/api/auto/start").status_code == 200
+    until(lambda: pilot.latched and not pilot.pending)
+
+
+def test_pause_during_tracking_tells_the_phone_once_with_the_reason(session):
+    pause_while_tracking(session)
+    client, pilot, browser, telegram, clock, path = session
+    until(lambda: telegram.calls)
+    clock.advance(24 * 3600)
+    time.sleep(0.6)
+    assert len(telegram.calls) == 1
+    sent = telegram.calls[0]
+    assert sent["chat"] == CHAT and sent["parse_mode"] is None
+    assert "追蹤已暫停" in sent["text"] and "需要你手動完成 Facebook 登入或驗證" in sent["text"]
+    assert any("已通知手機" in event["message"] for event in pilot.db.events())
+
+
+def test_pause_during_a_manual_check_does_not_message_the_person_at_the_computer(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    browser.error = NeedsUserAction("需要手動驗證")
+    clock.advance()
+    client.post("/api/check")
+    until(lambda: pilot.latched and not pilot.pending)
+    time.sleep(0.6)
+    assert telegram.calls == []
+
+
+def test_telegram_pause_message_points_to_the_notification_settings(session):
+    ready(session, tracking_mode="limited")
+    client, pilot, browser, telegram, clock, path = session
+    browser.posts.append(source("2"))
+    telegram.error = TelegramRateLimited(300)
+    clock.advance()
+    client.post("/api/auto/start")
+    until(lambda: pilot.pause_reason == "telegram" and not pilot.pending)
+    telegram.error = None
+    clock.advance(301)
+    until(lambda: telegram.calls)
+    assert "發送測試訊息" in telegram.calls[0]["text"] and "確認" not in telegram.calls[0]["text"]
+
+
+def test_pause_message_is_retried_after_the_connection_returns(session):
+    pause_while_tracking(session, TelegramError("無法連上 Telegram"))
+    client, pilot, browser, telegram, clock, path = session
+    until(lambda: pilot.alert_failures == 1)
+    telegram.error = None
+    time.sleep(0.6)
+    assert telegram.calls == []
+    clock.advance(61)
+    until(lambda: len(telegram.calls) == 1)
+
+
+def test_unsent_pause_message_is_dropped_once_the_user_responds(session):
+    pause_while_tracking(session, TelegramError("無法連上 Telegram"))
+    client, pilot, browser, telegram, clock, path = session
+    until(lambda: pilot.alert_failures == 1)
+    browser.error = telegram.error = None
+    assert client.post("/api/browser/confirm").status_code == 202
+    until(lambda: not pilot.latched and not pilot.pending)
+    clock.advance(3600)
+    time.sleep(0.6)
+    assert telegram.calls == []
+
+
+def test_rejected_pause_message_is_recorded_and_not_retried(session):
+    pause_while_tracking(session, TelegramError("這個個人聊天室目前無法接收 Bot 訊息", code=403))
+    client, pilot, browser, telegram, clock, path = session
+    until(lambda: any("無法通知手機" in event["message"] for event in pilot.db.events()))
+    telegram.error = None
+    clock.advance(24 * 3600)
+    time.sleep(0.6)
+    assert telegram.calls == []
+
+
+@pytest.mark.parametrize("error", [
+    TelegramError("Token 無效", code=401, not_sent=True),
+    TelegramError("無法連上 Telegram", not_sent=True),
+])
+def test_notification_that_never_reached_telegram_is_sent_on_the_next_check(session, error):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    browser.posts.append(source("2"))
+    telegram.error = error
+    clock.advance()
+    client.post("/api/auto/start")
+    until(lambda: pilot.phase in {"paused", "retrying"} and not pilot.pending)
+    waiting = next(post for post in pilot.db.posts(GROUP) if post["post_id"] == "2")
+    assert waiting["notification_status"] == "pending" and "補送" in waiting["error"]
+    telegram.error = None
+    clock.advance(61)
+    if pilot.latched:
+        assert client.post("/api/telegram/test").status_code == 200
+        clock.advance()
+        assert client.post("/api/auto/start").status_code == 200
+    clock.advance()
+    # The check must finish first: it schedules the next one from the current clock.
+    until(lambda: any(f"{GROUP}/posts/2/" in call["text"] for call in telegram.calls) and not pilot.pending)
+    clock.advance()
+    until(lambda: not pilot.pending and browser.calls.count(("collect", True)) >= 3)
+    assert sum(f"{GROUP}/posts/2/" in call["text"] for call in telegram.calls) == 1
+    delivered = next(post for post in pilot.db.posts(GROUP) if post["post_id"] == "2")
+    assert delivered["notification_status"] == "sent" and delivered["error"] == ""
+
+
+@pytest.mark.parametrize("token,expected", [
+    ("123456789:REISSUED_TOKEN_FOR_THE_SAME_BOT", "pending"),
+    ("987654321:TOKEN_OF_A_DIFFERENT_BOT", "held"),
+])
+def test_reissued_token_for_the_same_bot_keeps_waiting_notifications(session, token, expected):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    browser.posts.append(source("2"))
+    telegram.error = TelegramError("Token 無效", code=401, not_sent=True)
+    clock.advance()
+    client.post("/api/check")
+    until(lambda: pilot.latched and not pilot.pending)
+    body = {"group_url": GROUP, "telegram_token": token, "telegram_chat_id": CHAT}
+    assert client.post("/api/settings", json=body).status_code == 200
+    assert next(post for post in pilot.db.posts(GROUP) if post["post_id"] == "2")["notification_status"] == expected
+
+
 def test_rate_limited_digest_waits_then_sends_pending_posts_once(session):
     ready(session)
     client, pilot, browser, telegram, clock, path = session
@@ -745,6 +873,54 @@ def test_manual_page_change_and_dead_driver_never_trigger_navigation_or_reopen(t
     with pytest.raises(PilotBrowserError):
         browser.collect(GROUP, threading.Event(), refresh=True)
     assert factories == []
+
+
+class ReconnectingDriver(Driver):
+    """Shows Chromium's error page until the network is back and the group is opened again."""
+    def __init__(self):
+        super().__init__(f"{GROUP}?sorting_setting=CHRONOLOGICAL")
+        self.online = True
+        self.opened = []
+
+    def execute_script(self, script, *args):
+        from app.pilot_browser import PILOT_EXTRACT_POSTS
+        if script == PILOT_EXTRACT_POSTS and self.url.startswith("chrome-error:"):
+            return []
+        return super().execute_script(script, *args)
+
+    def refresh(self):
+        super().refresh()
+        if not self.online:
+            self.url = "chrome-error://chromewebdata/"
+
+    def get(self, url):
+        self.opened.append(url)
+        if not self.online:
+            raise RuntimeError("unknown error: net::ERR_INTERNET_DISCONNECTED")
+        self.url = url
+
+
+def test_reading_resumes_with_the_same_sorting_after_the_network_returns(tmp_path):
+    browser = PilotBrowser(tmp_path)
+    browser.driver = driver = ReconnectingDriver()
+    driver.online = False
+    for _ in range(2):
+        with pytest.raises(PilotOffline):
+            browser.collect(GROUP, threading.Event(), refresh=True)
+    assert driver.refreshes == 1 and len(driver.opened) == 1
+    driver.online = True
+    posts = browser.collect(GROUP, threading.Event(), refresh=True)
+    assert [post["post_id"] for post in posts] == ["1"]
+    assert driver.opened[-1] == f"{GROUP}?sorting_setting=CHRONOLOGICAL"
+
+
+def test_offline_window_is_not_reopened_for_a_manual_confirmation(tmp_path):
+    browser = PilotBrowser(tmp_path)
+    browser.driver = driver = ReconnectingDriver()
+    driver.url = "chrome-error://chromewebdata/"
+    with pytest.raises(PilotOffline, match="重新整理追蹤視窗"):
+        browser.confirm(GROUP, GROUP)
+    assert driver.opened == [] and driver.refreshes == 0
 
 
 def test_browser_reads_only_loaded_posts_and_strips_wrong_group_links(tmp_path):
