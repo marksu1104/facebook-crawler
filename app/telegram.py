@@ -91,8 +91,8 @@ class TelegramClient:
         return "TelegramClient(configured=True)"
 
     @staticmethod
-    def _decode(raw):
-        if len(raw) > 65536:
+    def _decode(raw, limit=65536):
+        if len(raw) > limit:
             raise TelegramError("Telegram 回應過大，請稍後再試。")
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -125,7 +125,7 @@ class TelegramClient:
         raise TelegramError(message, code=code if type(code) is int else None,
                             not_sent=code in {401, 403, 404} or chat_missing) from None
 
-    def _call(self, method: str, payload: dict):
+    def _call(self, method: str, payload: dict, *, timeout=None, limit=65536):
         request = urllib.request.Request(
             f"https://api.telegram.org/bot{self._token}/{method}",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -133,10 +133,10 @@ class TelegramClient:
             method="POST",
         )
         try:
-            with self._opener(request, timeout=self._timeout) as response:
+            with self._opener(request, timeout=timeout or self._timeout) as response:
                 status = getattr(response, "status", 200)
                 headers = getattr(response, "headers", None)
-                data = self._decode(response.read(65537))
+                data = self._decode(response.read(limit + 1), limit)
         except urllib.error.HTTPError as exc:
             status, headers = exc.code, exc.headers
             try:
@@ -202,7 +202,20 @@ class TelegramClient:
             chats[chat_id] = {"id": chat_id, "name": (name or "個人聊天室")[:160]}
         return list(chats.values())
 
-    def send_text(self, text: str, link: str | None = None, *, parse_mode: str | None = None) -> dict:
+    def get_messages(self, offset: int | None, wait: int) -> list[dict]:
+        """Wait up to that many seconds for messages; offset confirms every earlier one."""
+        payload = {"limit": 10, "timeout": wait, "allowed_updates": ["message"]}
+        if offset is not None:
+            payload["offset"] = offset
+        # Anyone can write to a bot, so ten long messages must not exceed the size limit.
+        result = self._call("getUpdates", payload, timeout=wait + 10, limit=2 * 1024 * 1024)
+        if not isinstance(result, list):
+            raise TelegramError("Telegram 未回傳有效的訊息清單。")
+        return [update for update in result if isinstance(update, dict) and type(update.get("update_id")) is int]
+
+    def send_text(self, text: str, link: str | None = None, *, parse_mode: str | None = None,
+                  keyboard: list[list[str]] | None = None) -> dict:
+        """Send one message; keyboard shows these buttons below the chat, and [] removes them."""
         if self.chat_id is None:
             raise TelegramError("請先選擇接收通知的個人聊天室。")
         if parse_mode not in (None, "HTML"):
@@ -215,8 +228,13 @@ class TelegramClient:
             payload["parse_mode"] = parse_mode
         if link is not None:
             payload["reply_markup"] = {"inline_keyboard": [[
-                {"text": "查看原始貼文", "url": _post_link(link)}
+                {"text": "開啟原文 ↗", "url": _post_link(link)}
             ]]}
+        elif keyboard:
+            payload["reply_markup"] = {"keyboard": [[{"text": label} for label in row] for row in keyboard],
+                                       "resize_keyboard": True, "is_persistent": True}
+        elif keyboard is not None:
+            payload["reply_markup"] = {"remove_keyboard": True}
         result = self._call("sendMessage", payload)
         if not isinstance(result, dict) or type(result.get("message_id")) is not int:
             raise TelegramError("Telegram 未確認訊息是否送出，請先到手機確認，避免重複發送。")

@@ -113,13 +113,22 @@ class FakeTelegram:
         self.transport.calls.append("get_updates")
         return [{"id": CHAT, "name": "我"}]
 
-    def send_text(self, text, link=None, *, parse_mode=None):
+    def get_messages(self, offset, wait):
+        time.sleep(0.01)
+        inbox, self.transport.inbox = self.transport.inbox, []
+        return inbox
+
+    def send_text(self, text, link=None, *, parse_mode=None, keyboard=None):
         if self.transport.before_send:
             self.transport.before_send()
         if self.transport.error:
             raise self.transport.error
-        self.transport.calls.append({"text": text, "link": link, "chat": self.chat, "parse_mode": parse_mode})
+        self.transport.calls.append({"text": text, "link": link, "chat": self.chat, "parse_mode": parse_mode, "keyboard": keyboard})
         return {"message_id": len(self.transport.calls), "chat_id": self.chat}
+
+
+def has_link(call, url):
+    return call["link"] == url or f'href="{url}"' in call["text"]
 
 
 class Transport:
@@ -127,6 +136,7 @@ class Transport:
         self.calls = []
         self.error = None
         self.before_send = None
+        self.inbox = []
 
     def client(self, token, chat=None):
         return FakeTelegram(self, token, chat)
@@ -299,7 +309,7 @@ def test_baseline_does_not_push_and_manual_checks_share_refresh_cooldown(session
     until(lambda: not pilot.pending)
     assert browser.calls[-1] == ("collect", True)
     assert len(telegram.calls) == 1
-    assert GROUP + "/posts/2/" in telegram.calls[0]["text"]
+    assert has_link(telegram.calls[0], GROUP + "/posts/2/")
     assert client.get("/api/state").json()["posts"][0]["notification_status"] == "sent"
 
 
@@ -501,10 +511,10 @@ def test_notification_that_never_reached_telegram_is_sent_on_the_next_check(sess
         assert client.post("/api/auto/start").status_code == 200
     clock.advance()
     # The check must finish first: it schedules the next one from the current clock.
-    until(lambda: any(f"{GROUP}/posts/2/" in call["text"] for call in telegram.calls) and not pilot.pending)
+    until(lambda: any(has_link(call, f"{GROUP}/posts/2/") for call in telegram.calls) and not pilot.pending)
     clock.advance()
     until(lambda: not pilot.pending and browser.calls.count(("collect", True)) >= 3)
-    assert sum(f"{GROUP}/posts/2/" in call["text"] for call in telegram.calls) == 1
+    assert sum(has_link(call, f"{GROUP}/posts/2/") for call in telegram.calls) == 1
     delivered = next(post for post in pilot.db.posts(GROUP) if post["post_id"] == "2")
     assert delivered["notification_status"] == "sent" and delivered["error"] == ""
 
@@ -620,7 +630,7 @@ def test_restart_restores_baseline_and_sends_new_posts_since_previous_run(sessio
         clock.advance()
         restarted_client.post("/api/check")
         until(lambda: not restarted.pending)
-        assert len(telegram.calls) == 1 and GROUP + "/posts/2/" in telegram.calls[0]["text"]
+        assert len(telegram.calls) == 1 and has_link(telegram.calls[0], GROUP + "/posts/2/")
 
 
 def test_changed_recipient_holds_queued_notifications(session):
@@ -742,7 +752,7 @@ def test_new_matching_posts_are_combined_and_all_marked_sent(session):
     assert len(telegram.calls) == 1
     assert sorted(p["notification_status"] for p in pilot.db.posts(GROUP)) == ["baseline", "sent", "sent"]
     assert all(GROUP + f"/posts/{number}/" in telegram.calls[0]["text"] for number in ("2", "3"))
-    assert "首次偵測" in telegram.calls[0]["text"] and "通知時間" in telegram.calls[0]["text"]
+    assert "2 篇新貼文" in telegram.calls[0]["text"] and "偵測" in telegram.calls[0]["text"]
     assert telegram.calls[0]["parse_mode"] == "HTML"
     assert "<blockquote>" in telegram.calls[0]["text"] and "開啟原文 ↗</a>" in telegram.calls[0]["text"]
 
@@ -770,7 +780,7 @@ def test_explicit_test_sends_selected_baseline_only_after_user_action(session):
     response = client.post(f"/api/posts/{post['id']}/test-notification")
     assert response.status_code == 200
     assert len(telegram.calls) == 1
-    assert "手動測試" in telegram.calls[0]["text"]
+    assert "🧪 測試" in telegram.calls[0]["text"] and telegram.calls[0]["link"] == post["url"]
     assert pilot.db.post(post["id"])["notification_status"] == "baseline"
     assert len(browser.calls) == 2
 
@@ -1240,7 +1250,7 @@ def test_excluded_authors_are_filtered_from_normal_merged_notifications(session)
     assert client.post("/api/check").status_code == 202
     until(lambda: not pilot.pending)
     assert len(telegram.calls) == 1
-    assert GROUP + "/posts/2/" not in telegram.calls[0]["text"]
+    assert not has_link(telegram.calls[0], GROUP + "/posts/2/")
     assert all(GROUP + f"/posts/{identity}/" in telegram.calls[0]["text"] for identity in ("3", "4"))
     blocked = next(post for post in client.get("/api/state").json()["posts"] if post["post_id"] == "2")
     assert not blocked["matched"] and blocked["author_excluded"]
@@ -1365,3 +1375,94 @@ def test_saving_settings_while_key_storage_is_unavailable_keeps_the_saved_token(
     assert restored.token == TOKEN and restored.settings["keywords"] == ["臨打"]
     restored.save_settings(body.model_copy(update={"remember_telegram_token": False}))
     assert restored.db.saved_token() is None
+
+
+def test_phone_control_is_off_until_the_user_enables_it(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    assert pilot.settings["remote_control"] is False and pilot.remote_target() is None
+    assert client.post("/api/settings", json={**pilot.settings, "remote_control": True}).status_code == 200
+    assert pilot.remote_target() == (TOKEN, CHAT)
+    response = client.post("/api/telegram/discover")
+    assert response.status_code == 409 and "遠端控制" in response.json()["detail"]
+    client.post("/api/telegram/forget")
+    assert pilot.remote_target() is None
+
+
+def test_phone_commands_follow_the_same_rules_as_the_page(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    assert "沒有在追蹤" in pilot.remote_command("status") and "沒有在追蹤" in pilot.remote_command("pause")
+    clock.advance()
+    assert "已開始" in pilot.remote_command("check")
+    until(lambda: not pilot.pending)
+    assert "沒有執行" in pilot.remote_command("check") and "請再等" in pilot.remote_command("check")
+    clock.advance()
+    assert "已繼續" in pilot.remote_command("resume") and pilot.auto
+    until(lambda: not pilot.pending and pilot.next_check > clock())
+    assert "已經在追蹤" in pilot.remote_command("resume")
+    status = pilot.remote_command("status")
+    assert "🟢 追蹤中" in status and "上次檢查" in status and "約 2 分鐘後" in status
+    assert "已暫停" in pilot.remote_command("pause") and not pilot.auto
+    pilot._pause("需要你手動完成 Facebook 登入或驗證；自動追蹤已暫停。")
+    assert "沒有執行" in pilot.remote_command("resume") and not pilot.auto
+    assert "需要回電腦處理" in pilot.remote_command("status")
+    assert [event["message"] for event in pilot.db.events() if "手機" in event["message"]] == [
+        "已從手機暫停追蹤。", "已從手機開始追蹤。", "已從手機要求檢查。"]
+
+
+def test_phone_check_brings_a_delayed_retry_forward_but_respects_the_cooldown(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    browser.error = PilotTransientError("社團載入逾時。")
+    clock.advance()
+    pilot.start_auto()
+    until(lambda: pilot.phase == "retrying" and not pilot.pending)
+    pilot.next_check = clock() + 3600
+    assert "約 2 分鐘後" in pilot.remote_command("check")
+    assert pilot.next_check == pilot.cooldown == clock() + 120
+    pilot.cooldown = clock()
+    assert "馬上開始" in pilot.remote_command("check")
+    browser.error = None
+    clock.advance()
+    until(lambda: pilot.phase == "ready" and not pilot.pending)
+
+
+def test_phone_message_reaches_the_tracker_and_is_answered(session):
+    ready(session, remote_control=True)
+    client, pilot, browser, telegram, clock, path = session
+    clock.advance()
+    telegram.inbox.append({"update_id": 1, "message": {"date": time.time(), "text": "/resume",
+                           "chat": {"id": int(CHAT), "type": "private"}, "from": {"id": int(CHAT)}}})
+    until(lambda: pilot.auto and any("已繼續" in call["text"] for call in telegram.calls if isinstance(call, dict)))
+    assert client.get("/api/state").json()["status"]["remote_error"] == ""
+
+
+def test_phone_buttons_appear_and_disappear_with_the_switch(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    messages = lambda: [call for call in telegram.calls if isinstance(call, dict)]
+    settings = {key: value for key, value in pilot.settings.items() if key in PilotSettings.model_fields}
+    for enabled, text in ((True, "已開啟"), (False, "已關閉")):
+        clock.advance()
+        assert client.post("/api/settings", json={**settings, "remote_control": enabled}).status_code == 200
+        until(lambda: messages() and text in messages()[-1]["text"])
+        assert bool(messages()[-1]["keyboard"]) == enabled and messages()[-1]["parse_mode"] == "HTML"
+    assert len(messages()) == 2
+
+
+def test_phone_replies_escape_text_from_the_tracker(session):
+    client, pilot, browser, telegram, clock, path = session
+    pilot.remote_reply(telegram.client(TOKEN, CHAT), "狀態 <1>\n<b>原因</b> & 處理")
+    assert telegram.calls[-1]["text"] == "<b>狀態 &lt;1&gt;</b>\n&lt;b&gt;原因&lt;/b&gt; &amp; 處理"
+
+
+def test_tracking_can_start_right_after_a_message_but_not_during_a_telegram_cooldown(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    clock.advance()
+    assert client.post("/api/telegram/test").status_code == 200
+    pilot.telegram_due = clock() + 300
+    assert client.post("/api/auto/start").status_code == 429
+    pilot.telegram_due = clock() + 1.1
+    assert client.post("/api/auto/start").status_code == 200

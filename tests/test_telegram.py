@@ -45,7 +45,7 @@ def test_send_plain_text_with_original_link_button():
     assert request["payload"]["text"] == "臨打 <b>今晚缺二</b>"
     assert "parse_mode" not in request["payload"]
     assert "disable_notification" not in request["payload"]
-    assert request["payload"]["reply_markup"]["inline_keyboard"] == [[{"text": "查看原始貼文", "url": POST}]]
+    assert request["payload"]["reply_markup"]["inline_keyboard"] == [[{"text": "開啟原文 ↗", "url": POST}]]
     assert request["timeout"] == 15
     assert TOKEN not in repr(client)
 
@@ -217,3 +217,27 @@ def test_rejections_that_settings_can_fix_count_as_not_sent(code, description, n
         TelegramClient(TOKEN, 456, opener=FakeTelegram(error=error)).send_text("測試")
     assert caught.value.code == code and caught.value.not_sent is not_sent
     assert description not in str(caught.value)
+
+
+def test_waiting_for_messages_confirms_the_offset_and_outlasts_the_long_poll():
+    updates = [{"update_id": 9, "message": {"text": "字" * 60000}}, {"update_id": "bad"}, None]
+    transport = FakeTelegram(updates)
+    assert TelegramClient(TOKEN, 456, opener=transport).get_messages(8, 20) == updates[:1]
+    request = transport.requests[0]
+    assert request["url"].endswith("/getUpdates") and request["timeout"] == 30
+    assert request["payload"] == {"offset": 8, "limit": 10, "timeout": 20, "allowed_updates": ["message"]}
+    first = FakeTelegram([])
+    TelegramClient(TOKEN, 456, opener=first).get_messages(None, 20)
+    assert "offset" not in first.requests[0]["payload"]
+    with pytest.raises(TelegramError):
+        TelegramClient(TOKEN, 456, opener=FakeTelegram({"not": "a list"})).get_messages(None, 20)
+
+
+def test_chat_buttons_are_shown_and_removed():
+    transport = FakeTelegram({"message_id": 1})
+    client = TelegramClient(TOKEN, 456, opener=transport)
+    client.send_text("狀態", keyboard=[["甲", "乙"], ["丙"]])
+    client.send_text("關閉", keyboard=[])
+    shown, removed = (request["payload"]["reply_markup"] for request in transport.requests)
+    assert shown == {"keyboard": [[{"text": "甲"}, {"text": "乙"}], [{"text": "丙"}]], "resize_keyboard": True, "is_persistent": True}
+    assert removed == {"remove_keyboard": True}

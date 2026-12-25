@@ -6,7 +6,7 @@
     'group-url', 'keywords', 'excludes', 'excluded-authors', 'match-mode', 'browser',
     'interval-seconds', 'max-checks', 'duration-minutes',
     'tracking-mode', 'notification-timezone', 'max-posts-per-check',
-    'telegram-token', 'telegram-chat-id', 'remember-telegram-token'
+    'telegram-token', 'telegram-chat-id', 'remember-telegram-token', 'remote-control'
   ];
   const busyPhases = new Set(['opening', 'confirming', 'checking', 'reading', 'sending', 'closing']);
   const phaseLabels = {
@@ -25,7 +25,7 @@
   const state = {
     data: null, loaded: false, dirty: false, actionBusy: false,
     refreshBusy: false, connected: true, stopped: false, serial: 0,
-    filter: 'all', expanded: new Set()
+    filter: '', expanded: new Set()
   };
 
   function escapeHTML(value) {
@@ -116,9 +116,37 @@
     $('notification-timezone').value = settings.notification_timezone || 'Asia/Taipei';
     $('max-posts-per-check').value = settings.max_posts_per_check ?? 20;
     $('telegram-chat-id').value = settings.telegram_chat_id || '';
+    $('remote-control').checked = settings.remote_control === true;
     // Tokens are write-only, including when an unexpected API response contains one.
     $('telegram-token').value = '';
     state.dirty = false;
+  }
+
+  // Relative times are written separately, so a passing minute never redraws the posts.
+  function agoLabel(value) {
+    const time = typeof value === 'number' ? value * 1000 : Date.parse(value);
+    if (!Number.isFinite(time)) return '';
+    const seconds = Math.round((Date.now() - time) / 1000);
+    if (seconds <= 0 && seconds > -90) return seconds ? `${-seconds} 秒後` : '剛剛';
+    if (seconds >= 0 && seconds < 60) return '剛剛';
+    const [amount, side] = [Math.round(Math.abs(seconds) / 60), seconds < 0 ? '後' : '前'];
+    if (amount < 60) return `${amount} 分鐘${side}`;
+    if (amount < 1440) return `${Math.round(amount / 60)} 小時${side}`;
+    return `${Math.round(amount / 1440)} 天${side}`;
+  }
+
+  function renderAges() {
+    document.querySelectorAll('[data-ago]').forEach(element => {
+      const text = agoLabel(element.dataset.ago) + (element.dataset.suffix || '');
+      if (element.textContent !== text) element.textContent = text;
+    });
+  }
+
+  function highlight(content, hits) {
+    const words = hits.map(String).filter(Boolean).sort((left, right) => right.length - left.length);
+    if (!words.length) return escapeHTML(content);
+    const pattern = new RegExp(`(${words.map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'gi');
+    return content.split(pattern).map((part, index) => index % 2 ? `<mark>${escapeHTML(part)}</mark>` : escapeHTML(part)).join('');
   }
 
   function renderSettingsSummary() {
@@ -197,11 +225,10 @@
 
   function renderWorkflow(data, busy) {
     const next = workflow(data, busy);
-    const labels = ['第 1 步 · 連接社團', '第 2 步 · 試讀與預覽', '第 3 步 · 通知與追蹤'];
-    $('step-label').textContent = labels[next.stage];
     $('workflow-title').textContent = next.title;
     $('workflow-description').textContent = next.description;
-    $('next-action').innerHTML = `${escapeHTML(next.label)} <span aria-hidden="true">${next.action === 'stop-auto' ? 'Ⅱ' : '→'}</span>`;
+    $('next-action').textContent = next.label;
+    $('next-action').className = `button next-action ${next.action === 'stop-auto' ? 'secondary' : 'primary'}`;
     $('next-action').dataset.action = next.action;
     $('next-action').disabled = next.disabled;
     $('next-action-note').textContent = next.note;
@@ -226,10 +253,12 @@
     $('phase-badge').textContent = status.phase === 'retrying' ? '等待重試' : auto && !busy ? '追蹤中' : phaseLabels[status.phase] || '尚未開始';
     $('phase-badge').className = 'badge' + (blocked ? ' error' : auto ? ' active' : busy ? ' warning' : '');
     $('status-message').textContent = sanitize(status.message || '請先設定追蹤來源。');
-    $('last-checked').textContent = status.last_checked ? dateLabel(status.last_checked) : '尚未讀取';
+    $('last-checked').textContent = status.last_checked ? agoLabel(status.last_checked) : '尚未讀取';
+    $('last-checked').title = status.last_checked ? dateLabel(status.last_checked) : '';
     $('cooldown').textContent = cooldown ? `尚需約 ${cooldown} 秒` : '目前可讀取';
-    $('next-check').textContent = auto && status.next_check_at ? dateLabel(status.next_check_at) : '未排定';
-    $('remaining-checks').textContent = auto ? status.remaining_checks == null ? '持續追蹤' : `${status.remaining_checks} 次` : '未開始';
+    $('next-check').textContent = auto && status.next_check_at ? agoLabel(status.next_check_at) : '未排定';
+    $('next-check').title = auto && status.next_check_at ? dateLabel(status.next_check_at) : '';
+    $('remaining-checks').textContent = auto ? status.remaining_checks == null ? '持續追蹤' : `剩 ${status.remaining_checks} 次` : '未開始';
     $('tracking-stats').hidden = !auto && !status.last_checked;
     $('resolved-group').textContent = status.resolved_group_url || '尚未確認';
     $('baseline-description').textContent = status.baseline_ready
@@ -262,8 +291,22 @@
     else if (!$('remember-telegram-token').checked) storageMessage = '儲存設定後會移除已保存的 Token，本次執行仍可繼續使用。';
     else if (settings.telegram_token_saved) storageMessage = 'Token 已加密保存，重開程式會自動載入。';
     $('token-storage-status').textContent = storageMessage;
+    let remoteMessage = '已啟用。你的 Bot 聊天室下方會出現狀態、立即檢查、暫停與繼續按鈕，沒看到時傳任意文字即可。電腦和程式需保持執行，登入驗證仍需回電腦處理。';
+    if (!$('remote-control').checked) remoteMessage = '開啟後，可在接收通知的私人聊天用按鈕查看狀態、暫停、繼續或立即檢查。其他人的訊息不會執行。';
+    else if (settings.remote_control !== true) remoteMessage = '儲存通知設定後開始生效。';
+    else if (!recipient) remoteMessage = '請先設定 Token 與接收通知的私人聊天。';
+    else if (status.remote_error) remoteMessage = sanitize(status.remote_error);
+    $('remote-status').textContent = remoteMessage;
+    // Once everything is set up, the guide makes room for the posts.
+    document.body.classList.toggle('home', recipient && (!!status.last_checked || (data.posts || []).length > 0));
+    $('telegram-guide').hidden = recipient;
+    const rules = (settings.keywords || []).map(word => `<span class="chip">${escapeHTML(word)}</span>`);
+    const excluded = (settings.excludes || []).map(word => `<span class="chip excluded">${escapeHTML(word)}</span>`);
+    setHTML('watching', `正在找 ${rules.join('') || '<span class="chip">所有貼文</span>'}${excluded.length ? `<span>排除</span>${excluded.join('')}` : ''}`);
+    $('watching').hidden = !settings.group_url;
     renderSettingsSummary();
     renderWorkflow(data, busy);
+    renderAges();
   }
 
   function renderPost(post) {
@@ -276,14 +319,15 @@
     const label = notificationLabels[post.notification_status] || '尚未通知';
     const hits = Array.isArray(post.hits) ? post.hits : [];
     const publication = post.published_at ? dateLabel(post.published_at) : post.posted_at ? `頁面顯示 ${post.posted_at}，精確時間未取得` : '精確發文時間未取得';
+    const times = `<p class="post-times">發文 ${escapeHTML(publication)}<br>首次偵測 ${escapeHTML(dateLabel(post.first_seen))}</p>`;
     let reason = post.author_excluded ? '已排除這位發文者' : '未通過關鍵字或排除詞比對';
-    if (post.matched) reason = hits.length ? `包含 ${hits.map(word => `「${String(word)}」`).join('、')}` : '符合已儲存的追蹤條件';
+    if (post.matched) reason = hits.length ? hits.join('、') : '符合已儲存的追蹤條件';
     return `<article class="post">
-      <div class="post-heading"><span class="author-avatar" aria-hidden="true">${escapeHTML(Array.from(author)[0])}</span><div class="post-author"><h3>${escapeHTML(author)}</h3><p>發文 ${escapeHTML(publication)}</p><p>首次偵測 ${escapeHTML(dateLabel(post.first_seen))}</p></div><span class="badge ${post.notification_status === 'sent' ? 'active' : ''}">${escapeHTML(label)}</span></div>
-      <p class="post-content${long && !expanded ? ' collapsed' : ''}">${escapeHTML(content)}</p>
+      <div class="post-heading"><span class="author-avatar" aria-hidden="true">${escapeHTML(Array.from(author)[0])}</span><div class="post-author"><h3>${escapeHTML(author)}</h3><p>${post.published_at ? `<time data-ago="${escapeHTML(post.published_at)}" data-suffix="發文"></time>` : escapeHTML(post.posted_at || '發文時間未取得')}</p></div><span class="badge ${post.notification_status === 'sent' ? 'active' : ['error', 'unknown'].includes(post.notification_status) ? 'error' : ''}">${escapeHTML(label)}</span></div>
+      <p class="post-content${long && !expanded ? ' collapsed' : ''}">${highlight(content, post.matched ? hits : [])}</p>
       ${long ? `<button type="button" class="text-button expand-post" data-expand-post="${escapeHTML(id)}" aria-expanded="${expanded}">${expanded ? '收合內容' : '展開完整已讀取內容'}</button>` : ''}
-      <div class="post-match${post.matched ? '' : ' unmatched'}"><span aria-hidden="true">${post.matched ? '✓' : '−'}</span><span>${post.matched ? '符合條件' : '未符合條件'} · ${escapeHTML(reason)}</span></div>
-      <div class="post-footer">${url ? `<a class="post-link" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">開啟原始貼文 ↗</a><button type="button" class="text-button test-post" data-test-post="${escapeHTML(id)}" disabled>發送這篇測試通知</button>` : '<span class="post-note">暫無可用原文連結，保留預覽</span>'}</div>
+      <div class="post-match${post.matched ? '' : ' unmatched'}">${post.matched ? '✓ 符合' : '未符合條件'} · ${escapeHTML(reason)}</div>
+      <div class="post-footer">${url ? `<a class="button secondary post-link" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">開啟原始貼文 ↗</a>${times}<button type="button" class="text-button test-post" data-test-post="${escapeHTML(id)}" disabled>發送這篇測試通知</button>` : `<span class="post-note">暫無可用原文連結，保留預覽</span>${times}`}</div>
       ${post.is_baseline ? '<p class="post-note">首次試讀收錄，不會因建立追蹤起點而自動推播。</p>' : ''}
       ${post.error ? `<p class="post-error">${escapeHTML(sanitize(post.error))}</p>` : ''}
     </article>`;
@@ -307,6 +351,7 @@
         (sourceOrder.get(String(right.post_id)) ?? sourceOrder.size));
     }
     const matched = posts.filter(post => post.matched);
+    if (!state.filter && posts.length) state.filter = matched.length ? 'matched' : 'all';
     const shown = state.filter === 'matched' ? matched : posts;
     $('post-count').textContent = posts.length;
     $('all-count').textContent = posts.length;
@@ -322,9 +367,9 @@
       : `${posts.filter(post => facebookURL(post.url)).length} 篇有原文連結`;
     let html;
     if (shown.length) html = shown.map(renderPost).join('');
-    else if (posts.length) html = '<div class="empty-state"><div class="empty-symbol" aria-hidden="true">⌕</div><h3>目前沒有符合條件的貼文</h3><p>可以查看全部貼文，或調整左側的關鍵字再儲存。</p></div>';
-    else if (data.status?.baseline_ready) html = '<div class="empty-state"><div class="empty-symbol" aria-hidden="true">▤</div><h3>這次沒有讀取到貼文</h3><p>請確認追蹤視窗顯示社團貼文，再使用上方按鈕試讀一次。</p></div>';
-    else html = '<div class="empty-state"><div class="empty-symbol" aria-hidden="true">▤</div><h3>關心的消息，會在這裡集合</h3><p>連接社團並試讀後，即可預覽貼文與關鍵字比對結果。</p><div class="empty-steps"><span>連接社團</span><span aria-hidden="true">→</span><span>試讀預覽</span><span aria-hidden="true">→</span><span>通知手機</span></div></div>';
+    else if (posts.length) html = '<div class="empty-state"><h3>目前沒有符合條件的貼文</h3><p>可以查看全部貼文，或調整左側的關鍵字再儲存。</p></div>';
+    else if (data.status?.baseline_ready) html = '<div class="empty-state"><h3>這次沒有讀取到貼文</h3><p>請確認追蹤視窗顯示社團貼文，再使用上方按鈕試讀一次。</p></div>';
+    else html = '<div class="empty-state"><h3>關心的消息，會在這裡集合</h3><p>連接社團並試讀後，即可預覽貼文與關鍵字比對結果。</p></div>';
     setHTML('posts', html);
   }
 
@@ -386,7 +431,8 @@
       notification_timezone: $('notification-timezone').value.trim(),
       max_posts_per_check: Number($('max-posts-per-check').value),
       telegram_chat_id: $('telegram-chat-id').value.trim(),
-      remember_telegram_token: $('remember-telegram-token').checked
+      remember_telegram_token: $('remember-telegram-token').checked,
+      remote_control: $('remote-control').checked
     };
     const token = $('telegram-token').value.trim();
     if (token) body.telegram_token = token;

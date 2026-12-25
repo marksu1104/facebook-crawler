@@ -109,7 +109,7 @@ test('continuous tracking and limited tracking controls remain usable with old s
 test('publication and detection times are displayed separately in the selected timezone',async()=>{
   const app=await setup({posts:[{...samplePost,published_at:'2026-11-11T11:00:00Z',first_seen:'2026-11-11T11:06:07Z'}]});
   try {
-    const text=app.document.querySelector('.post-author').textContent;
+    const text=app.document.querySelector('.post').textContent;
     assert.match(text,/19:00:00/);
     assert.match(text,/首次偵測.*19:06:07/);
     assert.match(text,/GMT\+8/);
@@ -463,4 +463,85 @@ test('an unchanged refresh keeps the post and event elements in place',async()=>
     await poll();
     assert.match(app.document.querySelector('#posts article').textContent,/臨打已滿/);
   } finally { await app.close(); }
+});
+
+test('phone control is opt-in and explains its current state',async()=>{
+  const app=await setup({settings:{telegram_configured:true,telegram_chat_id:'1001'}});
+  const box=app.document.getElementById('remote-control'),text=()=>app.document.getElementById('remote-status').textContent;
+  try {
+    assert.equal(box.checked,false);
+    assert.match(text(),/開啟後/);
+    box.click();
+    assert.match(text(),/儲存/);
+    submit(app);
+    await until(()=>app.calls.some(call=>call.path==='/api/settings'));
+    assert.equal(app.calls.find(call=>call.path==='/api/settings').body.remote_control,true);
+    await until(()=>/已啟用/.test(text()));
+    assert.match(text(),/按鈕/);
+    app.db.status.remote_error='此 Bot 已有其他收訊設定，請確認使用的是這個工具專用的 Bot。';
+    app.window.poll();
+    await until(()=>/其他收訊設定/.test(text()));
+    assert.deepEqual(app.errors,[]);
+  } finally { await app.close(); }
+});
+
+test('phone control asks for the missing recipient first',async()=>{
+  const app=await setup({settings:{remote_control:true,telegram_configured:true}});
+  try { assert.match(app.document.getElementById('remote-status').textContent,/私人聊天/); assert.equal(app.document.getElementById('remote-control').checked,true); } finally { await app.close(); }
+});
+
+test('matched posts come first and their words are highlighted without running markup',async()=>{
+  const posts=[{...samplePost,id:'no',matched:false,hits:[]},{...samplePost,id:'yes',matched:true,hits:['缺人','<b>','a.c'],content:'今晚缺人 <b>粗體</b> A.C abc'}];
+  const app=await setup({posts});
+  try {
+    assert.equal(app.document.getElementById('filter-matched').getAttribute('aria-pressed'),'true');
+    assert.equal(app.document.querySelectorAll('#posts .post').length,1);
+    assert.deepEqual([...app.document.querySelectorAll('mark')].map(mark=>mark.textContent),['缺人','<b>','A.C']);
+    assert.equal(app.document.querySelector('.post-content').textContent,'今晚缺人 <b>粗體</b> A.C abc');
+    app.document.getElementById('filter-all').click();
+    app.window.poll();
+    await until(()=>app.calls.length===2);
+    assert.equal(app.document.querySelectorAll('#posts .post').length,2);
+    assert.deepEqual(app.errors,[]);
+  } finally {await app.close();}
+});
+
+test('all posts are listed when none of them match',async()=>{
+  const app=await setup({posts:[{...samplePost,matched:false,hits:[]}]});
+  try { assert.equal(app.document.querySelectorAll('#posts .post').length,1); } finally {await app.close();}
+});
+
+test('elapsed times move on without redrawing the posts',async()=>{
+  const ago=minutes=>new Date(Date.now()-minutes*60000).toISOString();
+  const app=await setup({posts:[{...samplePost,published_at:ago(5)}],status:{auto_running:true,last_checked:ago(200),next_check_at:Date.now()/1000+3600}});
+  const text=id=>app.document.getElementById(id).textContent;
+  try {
+    const post=app.document.querySelector('.post'),label=post.querySelector('time');
+    assert.equal(label.textContent,'5 分鐘前發文');
+    assert.equal(text('last-checked'),'3 小時前');
+    assert.equal(text('next-check'),'1 小時後');
+    const real=app.window.Date.now;
+    app.window.Date.now=()=>real()+4*60000;
+    app.db.status.next_check_at=(real()+4*60000)/1000+45;
+    app.window.poll();
+    await until(()=>label.textContent==='9 分鐘前發文');
+    assert.match(text('next-check'),/^4[45] 秒後$/);
+    assert.equal(app.document.querySelector('.post'),post);
+    assert.deepEqual(app.errors,[]);
+  } finally {await app.close();}
+});
+
+test('the setup guide gives way to the current rules once tracking is possible',async()=>{
+  const app=await setup({posts:[samplePost],settings:{keywords:['臨打','<i>'],excludes:['已滿']}});
+  const home=()=>app.document.body.classList.contains('home');
+  try {
+    assert.equal(home(),false);
+    assert.equal(app.document.getElementById('telegram-guide').hidden,false);
+    Object.assign(app.db.settings,{telegram_configured:true,telegram_chat_id:'1001'});
+    app.window.poll();
+    await until(home);
+    assert.equal(app.document.getElementById('telegram-guide').hidden,true);
+    assert.deepEqual([...app.document.querySelectorAll('#watching .chip')].map(chip=>chip.textContent),['臨打','<i>','已滿']);
+    assert.deepEqual(app.errors,[]);
+  } finally {await app.close();}
 });

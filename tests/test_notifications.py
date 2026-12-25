@@ -3,7 +3,7 @@ from html.parser import HTMLParser
 
 import pytest
 
-from app.notifications import build_digests, format_time, normalize_published_at
+from app.notifications import build_digests, format_time, normalize_published_at, short_time
 
 
 POST = {"id": "one", "author": "測試作者", "content": "今晚臨打缺人", "posted_at": "3 分鐘前",
@@ -15,18 +15,34 @@ def test_digest_separates_publication_detection_and_notification_times():
     messages = build_digests([POST], "Asia/Taipei", "2026-11-11T11:07:08+00:00")
     assert len(messages) == 1
     text = messages[0][1]
-    assert "發文時間 2026-11-11 19:00:00" in text
-    assert "首次偵測 2026-11-11 19:06:07" in text
-    assert "通知時間 2026-11-11 19:07:08" in text
-    assert "台北時間" in text and "+0800" not in text
-    assert POST["url"] in text and POST["content"] in text
+    assert "發文 19:00 · 偵測 19:06</i>" in text
+    assert "發文 06:00 · 偵測 06:06（America/New_York）" in build_digests([POST], "America/New_York", POST["first_seen"])[0][1]
+
+
+def test_first_line_names_the_matched_words_and_the_author():
+    post = {**POST, "hits": ["臨打", "<缺人>"]}
+    single = build_digests([post], "Asia/Taipei", POST["first_seen"])[0][1]
+    assert single.startswith("<b>🔔 臨打、&lt;缺人&gt; · 測試作者</b>\n<blockquote>今晚臨打缺人</blockquote>")
+    assert POST["url"] not in single  # the button below the message opens it
+    several = build_digests([post, {**POST, "hits": ["缺人", "臨打"]}, POST], "Asia/Taipei", POST["first_seen"])[0][1]
+    assert several.startswith("<b>🔔 3 篇新貼文 · 臨打、&lt;缺人&gt;、缺人</b>")
+    assert "<b>3 · 新貼文 · 測試作者</b>" in several and several.count(POST["url"]) == 3
+    assert build_digests([POST], "Asia/Taipei", POST["first_seen"], True)[0][1].startswith("<b>🧪 測試 · 新貼文")
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("2026-11-10T16:00:00Z", "00:00"), ("2026-11-10T15:59:00Z", "11/10 23:59"),
+    ("2025-11-11T11:00:00Z", "2025/11/11 19:00"), ("3 分鐘前", "未提供"),
+])
+def test_short_time_only_adds_the_parts_that_differ_from_today(value, expected):
+    assert short_time(value, "Asia/Taipei", "2026-11-11T11:07:08+00:00") == expected
 
 
 def test_missing_publication_time_is_explicit_without_estimating_from_relative_text():
     post = {**POST, "published_at": ""}
     text = build_digests([post], "Asia/Taipei", POST["first_seen"])[0][1]
     assert "精確時間未取得（頁面顯示 3 分鐘前）" in text
-    assert "首次偵測 2026-11-11 19:06:07" in text
+    assert "偵測 19:06" in text
 
 
 def test_large_digest_preserves_all_previews_and_links_across_valid_message_sizes():

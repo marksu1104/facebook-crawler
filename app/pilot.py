@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -19,8 +20,9 @@ from pydantic import BaseModel, Field, SecretStr, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .models import author_is_excluded, match_keywords
-from .notifications import build_digests, format_time, normalize_published_at
+from .notifications import build_digests, format_time, normalize_published_at, short_time
 from .pilot_browser import COLLAPSED, PilotBrowser, PilotBrowserError, PilotCancelled, PilotTransientError, pilot_group_url
+from .remote import BUTTONS, TelegramRemote
 from .telegram import TelegramClient, TelegramError, TelegramRateLimited
 from .token_store import TokenStorageError, default_token_cipher, token_storage_supported
 
@@ -53,6 +55,7 @@ class PilotSettings(BaseModel):
     telegram_chat_id: str = ""
     telegram_token: SecretStr | None = None
     remember_telegram_token: bool = Field(default_factory=lambda: token_storage_supported())
+    remote_control: bool = False
 
     @field_validator("tracking_mode")
     @classmethod
@@ -358,6 +361,9 @@ class Pilot:
         self.phase = "idle"
         self.message = "先儲存設定，開啟社團視窗並親自登入。尚未進行自動讀取。"
         self.thread = threading.Thread(target=self._loop, name="supervised-pilot", daemon=True)
+        self.remote = TelegramRemote(self)
+        # Not joined on exit: it may be waiting for Telegram and holds nothing to clean up.
+        self.remote_thread = threading.Thread(target=self.remote.run, name="telegram-remote", daemon=True)
 
     @property
     def latched(self):
@@ -365,6 +371,7 @@ class Pilot:
 
     def start(self):
         self.thread.start()
+        self.remote_thread.start()
 
     def close(self):
         self.shutdown.set()
@@ -392,6 +399,7 @@ class Pilot:
                       "cooldown_until": epoch + max(0, self.cooldown - self.clock()),
                       "next_check_at": epoch + max(0, self.next_check - self.clock()) if self.auto else None,
                       "last_checked": self.last_checked,
+                      "remote_error": self.remote.error,
                       "preview_post_ids": list(self.preview_order),
                       "scan_summary": dict(getattr(self.browser, "scan_summary", {}))}
             posts = self.db.posts(self.history_group)
@@ -496,7 +504,8 @@ class Pilot:
             if not self.baseline:
                 raise PilotBusy("請先讀取目前頁面建立基準，第一輪不發送歷史貼文。")
             self._client()
-            if self.clock() < self.telegram_due:
+            # The short gap between two messages is waited out when sending; only refuse a real cooldown.
+            if self.telegram_due - self.clock() > 5:
                 raise Cooldown("Telegram 仍在冷卻中，請稍後再開始。")
             if self.auto:
                 return {"ok": True}
@@ -773,6 +782,8 @@ class Pilot:
                 self.pending.discard(name)
 
     def discover(self):
+        if self.remote_target():
+            raise PilotBusy("手機遠端控制正在接收訊息。請先取消勾選並儲存，再讀取聊天清單。")
         with self._telegram_action("telegram-discover"):
             client = self._client(require_chat=False)
             bot = self._telegram_call(client.get_me)
@@ -796,6 +807,72 @@ class Pilot:
             self.event("已主動發送一則 Telegram 連線測試訊息。")
             return {"ok": True}
 
+    def telegram_target(self):
+        with self.lock:
+            chat = self.settings["telegram_chat_id"]
+            return (self.token, chat) if self.token and chat else None
+
+    def remote_target(self):
+        """The token and the only chat allowed to send commands, or None while switched off."""
+        with self.lock:
+            return self.telegram_target() if self.settings["remote_control"] else None
+
+    def remote_reply(self, client, text, keyboard=BUTTONS):
+        title, _, rest = escape(text, quote=False).partition("\n")
+        if rest:
+            title = f"<b>{title}</b>\n"
+        # During a long Telegram cooldown the command still counts; only its reply is dropped.
+        if self.telegram_due - self.clock() <= 5:
+            self._telegram_call(lambda: client.send_text(title + rest, parse_mode="HTML", keyboard=keyboard), wait=True)
+
+    def remote_command(self, command):
+        """Run one phone command and return the reply."""
+        try:
+            with self.lock:
+                if command == "status":
+                    return self._remote_status()
+                if command == "pause":
+                    if not self.auto:
+                        return "目前沒有在追蹤。"
+                    self.stop_auto()
+                    event, reply = "已從手機暫停追蹤。", "⏹ 已暫停追蹤。"
+                elif command == "resume":
+                    if self.auto:
+                        return "🟢 已經在追蹤中。"
+                    self.start_auto()
+                    event, reply = "已從手機開始追蹤。", "🟢 已繼續追蹤。\n下次檢查 " + self._remote_wait()
+                elif self.auto:
+                    self.next_check = max(self.clock(), self.cooldown)
+                    event, reply = "已從手機要求檢查。", f"🔍 已安排檢查，{self._remote_wait()}開始。"
+                else:
+                    self.enqueue("check")
+                    event = "已從手機要求檢查。"
+                    reply = "🔍 已開始檢查。\n有符合條件的新貼文會直接通知。"
+            self.event(event)
+            return reply
+        except PilotBusy as exc:
+            return f"⚠️ 沒有執行\n{exc}"
+
+    def _remote_wait(self):
+        seconds = round(self.next_check - self.clock())
+        if seconds < 5:
+            return "馬上"
+        return f"約 {seconds} 秒後" if seconds < 90 else f"約 {round(seconds / 60)} 分鐘後"
+
+    def _remote_status(self):
+        if self.latched:
+            title = "⚠️ 已暫停，需要回電腦處理"
+        elif self.auto:
+            title = "🔄 等待重試" if self.phase == "retrying" else "🟢 追蹤中"
+        else:
+            title = "⏹ 沒有在追蹤"
+        lines = [title, self.message]
+        if self.last_checked:
+            lines.append("上次檢查 " + short_time(self.last_checked, self.settings["notification_timezone"], timestamp()))
+        if self.auto:
+            lines.append("下次檢查 " + self._remote_wait())
+        return "\n".join(lines)
+
     def _deliver_post(self, post, explicit_test=False):
         return self._deliver_posts([post], explicit_test=explicit_test)
 
@@ -804,13 +881,14 @@ class Pilot:
             return 0
         client = self._client()
         messages = build_digests(posts, self.settings["notification_timezone"], timestamp(), explicit_test)
+        link = posts[0]["url"] if len(posts) == 1 else None
         for batch, text in messages:
             identities = [post["id"] for post in batch]
 
             def send():
                 if not explicit_test:
                     self.db.deliveries(identities, "sending")
-                return client.send_text(text, parse_mode="HTML")
+                return client.send_text(text, link, parse_mode="HTML")
 
             try:
                 self._telegram_call(send, wait=not explicit_test, cancellable=not explicit_test)

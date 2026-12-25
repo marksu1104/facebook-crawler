@@ -1,4 +1,4 @@
-"""Build bounded post digests with explicit publication and detection times."""
+"""Build bounded post digests that lead with the matched words and the post itself."""
 import re
 from datetime import datetime, timezone
 from html import escape
@@ -33,6 +33,18 @@ def format_time(value, timezone_name, *, with_offset=True):
     return local.strftime("%Y-%m-%d %H:%M:%S %z" if with_offset else "%Y-%m-%d %H:%M:%S")
 
 
+def short_time(value, timezone_name, now):
+    """Leave out the date for today and the year for this year."""
+    normalized = normalize_published_at(value)
+    if not normalized:
+        return "未提供"
+    zone = ZoneInfo(timezone_name)
+    local, today = datetime.fromisoformat(normalized).astimezone(zone), datetime.fromisoformat(now).astimezone(zone)
+    if local.date() == today.date():
+        return local.strftime("%H:%M")
+    return local.strftime("%m/%d %H:%M" if local.year == today.year else "%Y/%m/%d %H:%M")
+
+
 def preview(value, limit, *, preserve_lines=False):
     text = str(value or "")
     if preserve_lines:
@@ -46,34 +58,37 @@ def preview(value, limit, *, preserve_lines=False):
     return encoded[:(limit - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
 
 
-def post_preview(post, index, timezone_name):
-    published = format_time(post.get("published_at", ""), timezone_name, with_offset=False)
+def post_title(post):
+    words = preview("、".join(post.get("hits") or []), 40) or "新貼文"
+    return escape(f"{words} · {preview(post.get('author') or '未提供發文者', 60)}")
+
+
+def post_body(post, timezone_name, sent_at):
+    published = short_time(post.get("published_at", ""), timezone_name, sent_at)
     if published == "未提供":
         page_time = preview(post.get("posted_at"), 80)
         published = "精確時間未取得" + (f"（頁面顯示 {page_time}）" if page_time else "")
-    author = escape(preview(post.get("author") or "未提供發文者", 60))
+    detected = short_time(post.get("first_seen", ""), timezone_name, sent_at)
+    # The phone shows its own local time, so name the zone when it is not the default one.
+    zone = "" if timezone_name == "Asia/Taipei" else f"（{timezone_name}）"
     content = escape(preview(post.get("content"), 240, preserve_lines=True))
-    detected = format_time(post.get("first_seen", ""), timezone_name, with_offset=False)
-    url = escape(_post_link(post["url"]), quote=True)
-    return (
-        f"<b>{index} · {author}</b>\n"
-        f"<blockquote>{content}</blockquote>\n"
-        f"<i>發文時間 {escape(published)}\n首次偵測 {escape(detected)}</i>\n"
-        f'<a href="{url}">開啟原文 ↗</a>'
-    )
+    return f"<blockquote>{content}</blockquote>\n<i>{escape(f'發文 {published} · 偵測 {detected}{zone}')}</i>"
 
 
 def build_digests(posts, timezone_name, sent_at, explicit_test=False):
-    title = "🧪 貼文通知手動測試" if explicit_test else "🔔 找到新貼文"
-    zone_label = "台北時間" if timezone_name == "Asia/Taipei" else timezone_name
-    heading = (f"<b>{title} · {len(posts)} 篇</b>\n"
-               f"<i>通知時間 {escape(format_time(sent_at, timezone_name, with_offset=False))}"
-               f" · {escape(zone_label)}</i>")
+    """Return (posts, text) per message. A single post leaves its link to the button below it."""
+    icon = "🧪 測試 · " if explicit_test else "🔔 "
+    links = [escape(_post_link(post["url"]), quote=True) for post in posts]
+    if len(posts) == 1:
+        return [(posts, f"<b>{icon}{post_title(posts[0])}</b>\n{post_body(posts[0], timezone_name, sent_at)}")]
+    words = preview("、".join(dict.fromkeys(word for post in posts for word in post.get("hits") or [])), 60)
+    heading = f"<b>{icon}{len(posts)} 篇新貼文{escape(' · ' + words if words else '')}</b>"
     messages = []
     current_posts = []
     text = heading
-    for index, post in enumerate(posts, 1):
-        entry = post_preview(post, index, timezone_name)
+    for index, (post, link) in enumerate(zip(posts, links), 1):
+        entry = (f"<b>{index} · {post_title(post)}</b>\n{post_body(post, timezone_name, sent_at)}\n"
+                 f'<a href="{link}">開啟原文 ↗</a>')
         separator = "\n\n────────────\n\n" if current_posts else "\n\n"
         if len((text + separator + entry).encode("utf-16-le")) > 3900 * 2:
             if not current_posts:
