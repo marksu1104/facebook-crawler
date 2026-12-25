@@ -20,7 +20,7 @@
     baseline: '起點貼文', pending: '等待通知', sending: '發送中', sent: '已通知',
     error: '通知失敗', unknown: '送達狀態未確認', held: '保留預覽',
     skipped_no_link: '暫無原文連結', non_match: '未符合條件', not_matched: '未符合條件',
-    preview: '預覽', not_sent: '尚未通知', skipped: '未發送'
+    older: '較早發布，未通知', preview: '預覽', not_sent: '尚未通知', skipped: '未發送'
   };
   const state = {
     data: null, loaded: false, dirty: false, actionBusy: false,
@@ -329,6 +329,7 @@
       <div class="post-match${post.matched ? '' : ' unmatched'}">${post.matched ? '✓ 符合' : '未符合條件'} · ${escapeHTML(reason)}</div>
       <div class="post-footer">${url ? `<a class="button secondary post-link" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">開啟原始貼文 ↗</a>${times}<button type="button" class="text-button test-post" data-test-post="${escapeHTML(id)}" disabled>發送這篇測試通知</button>` : `<span class="post-note">暫無可用原文連結，保留預覽</span>${times}`}</div>
       ${post.is_baseline ? '<p class="post-note">首次試讀收錄，不會因建立追蹤起點而自動推播。</p>' : ''}
+      ${post.notification_status === 'older' ? '<p class="post-note">在追蹤起點之前就發布，可能因其他貼文被刪除才出現，只收錄不通知。</p>' : ''}
       ${post.error ? `<p class="post-error">${escapeHTML(sanitize(post.error))}</p>` : ''}
     </article>`;
   }

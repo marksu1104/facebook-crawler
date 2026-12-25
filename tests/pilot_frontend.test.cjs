@@ -545,3 +545,12 @@ test('the setup guide gives way to the current rules once tracking is possible',
     assert.deepEqual(app.errors,[]);
   } finally {await app.close();}
 });
+
+test('a post older than the starting point explains why it was not sent',async()=>{
+  const app=await setup({posts:[{...samplePost,is_baseline:false,notification_status:'older'}]});
+  try {
+    assert.match(app.document.querySelector('.post .badge').textContent,/較早發布/);
+    assert.match(app.document.querySelector('.post .post-note').textContent,/追蹤起點之前/);
+    assert.deepEqual(app.errors,[]);
+  } finally {await app.close();}
+});

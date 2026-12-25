@@ -225,6 +225,13 @@ class PilotDatabase:
         with self.connect() as db:
             db.execute("INSERT OR REPLACE INTO baselines VALUES(?,?,?)", (group, self.scope(settings), timestamp()))
 
+    def baseline_end(self, group):
+        """When the last post of the starting point was published. Pages list the newest first."""
+        with self.connect() as db:
+            row = db.execute("""SELECT published_at FROM posts WHERE group_url=? AND is_baseline=1
+                             AND published_at<>'' ORDER BY rowid DESC LIMIT 1""", (group,)).fetchone()
+        return row[0] if row else ""
+
     def pending_notifications(self, group):
         with self.connect() as db:
             rows = db.execute("SELECT * FROM posts WHERE group_url=? AND notification_status='pending' AND matched=1 ORDER BY first_seen,rowid LIMIT 50", (group,))
@@ -714,7 +721,8 @@ class Pilot:
             raise PilotCancelled()
         if not any(post.get("post_id") and post.get("url") for post in posts):
             raise PilotBrowserError("貼文沒有可驗證的原始連結，尚未建立基準或發送通知。請先確認擷取方式。")
-        added, matches = 0, 0
+        added, matches, older = 0, 0, 0
+        baseline_end = self.db.baseline_end(self.group)
         for source in posts:
             if self.cancel.is_set():
                 raise PilotCancelled()
@@ -724,6 +732,11 @@ class Pilot:
             added += 1
             matches += int(post["matched"])
             if baseline or not post["matched"]:
+                continue
+            # When posts are deleted, older ones move up into view. They are not news.
+            if post["published_at"] and post["published_at"] < baseline_end:
+                older += 1
+                self.db.delivery(post["id"], "older")
                 continue
             if not self.token or not self.settings["telegram_chat_id"]:
                 self.db.delivery(post["id"], "preview", "尚未完成 Telegram 設定；只收錄，不補發。")
@@ -739,7 +752,8 @@ class Pilot:
             self.next_check = max(self.clock() + self.settings["interval_seconds"], self.cooldown)
             self.phase = "ready"
             self.message = (f"基準已建立：收錄 {added} 篇，未發送歷史貼文。" if baseline else
-                            f"檢查完成：首次收錄 {added} 篇，符合 {matches} 篇，合併送出 {sent} 則通知。")
+                            f"檢查完成：首次收錄 {added} 篇，符合 {matches} 篇，合併送出 {sent} 則通知。"
+                            + (f"其中 {older} 篇在追蹤起點之前發布，未通知。" if older else ""))
         self.event(self.message)
 
     def _client(self, require_chat=True):

@@ -1466,3 +1466,34 @@ def test_tracking_can_start_right_after_a_message_but_not_during_a_telegram_cool
     assert client.post("/api/auto/start").status_code == 429
     pilot.telegram_due = clock() + 1.1
     assert client.post("/api/auto/start").status_code == 200
+
+
+def test_posts_older_than_the_starting_point_are_kept_but_not_notified(session):
+    client, pilot, browser, telegram, clock, path = session
+    at = lambda identity, day: {**source(identity, "臨打缺人"), "published_at": f"2026-11-{day}T08:00:00Z" if day else ""}
+    pinned, newest, last = at("1", "01"), at("2", "20"), at("3", "10")
+    browser.posts = [pinned, newest, last]
+    ready(session)
+    # A deletion lets an older post move up. The others are new, approved late, or undated.
+    browser.posts = [pinned, at("4", "21"), newest, at("5", "15"), at("6", ""), at("7", "09")]
+    clock.advance()
+    client.post("/api/check")
+    until(lambda: not pilot.pending)
+    assert {post["post_id"]: post["notification_status"] for post in pilot.db.posts(GROUP)} == {
+        "1": "baseline", "2": "baseline", "3": "baseline", "4": "sent", "5": "sent", "6": "sent", "7": "older"}
+    assert len(telegram.calls) == 1 and not has_link(telegram.calls[0], GROUP + "/posts/7/")
+    assert "符合 4 篇，合併送出 1 則通知。其中 1 篇在追蹤起點之前發布，未通知。" in pilot.message
+    clock.advance()
+    client.post("/api/check")
+    until(lambda: not pilot.pending)
+    assert len(telegram.calls) == 1
+
+
+def test_undated_starting_points_never_hold_back_a_post(session):
+    ready(session)
+    client, pilot, browser, telegram, clock, path = session
+    browser.posts = [{**source("2", "臨打缺人"), "published_at": "2010-01-01T08:00:00Z"}]
+    clock.advance()
+    client.post("/api/check")
+    until(lambda: not pilot.pending)
+    assert len(telegram.calls) == 1 and has_link(telegram.calls[0], GROUP + "/posts/2/")
